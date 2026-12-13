@@ -25,6 +25,7 @@ FLASH_BASE = 0x00C00000
 INJECT_OFF = 0x019000
 INJECT_VMA = FLASH_BASE + INJECT_OFF
 INJECT_MAX = 0x20000  # 128 KB free cave
+SPLASH_OFF = 0x037000  # boot splash lives at the end of the cave; code must end before it
 
 HOOKS = [
     ("hook_music_menu_create",   0x00D7D56E, 0x00D8B9D8),
@@ -123,7 +124,7 @@ def crc16_ccitt_false(buf: bytes) -> int:
 
 def apply_apple_splash(patched: bytearray) -> None:
     """Replace the stock 'welcome' splash descriptor at 0x0fdc8c with assets/splash.png
-    (cropped Apple logo, centered on pure #000000 black, stored at 0x028000 inside free cave)."""
+    (cropped Apple logo, centered on pure #000000 black, stored at 0x037000 near the end of the free cave, leaving 0x019000..0x037000 for code)."""
     from PIL import Image
 
     splash_path = os.path.join(REPO_DIR, "assets", "splash.png")
@@ -156,7 +157,7 @@ def apply_apple_splash(patched: bytearray) -> None:
         buf += bytes((b, g, r, 0xFF))
     buf += pixels
 
-    splash_off = 0x028000
+    splash_off = SPLASH_OFF
     assert splash_off + len(buf) <= INJECT_OFF + INJECT_MAX, "Splash image exceeds free cave!"
     assert all(b == 0 for b in patched[splash_off : splash_off + len(buf)]), "Splash cave not empty!"
     patched[splash_off : splash_off + len(buf)] = buf
@@ -241,7 +242,7 @@ def main() -> None:
     run([*zig, "objcopy", "-O", "binary", "--only-section=.text", elf, binf])
 
     code = open(binf, "rb").read()
-    assert len(code) <= INJECT_MAX, f"Injected code too large: {len(code)} > {INJECT_MAX}"
+    assert INJECT_OFF + len(code) <= SPLASH_OFF, f"Injected code too large: {len(code)} > {SPLASH_OFF - INJECT_OFF} (overlaps splash)"
     print(f"Compiled iPod UI binary: {len(code)} bytes ({len(code)/1024:.1f} KB / {INJECT_MAX//1024} KB cave)")
 
     syms = elf_symbols(elf)

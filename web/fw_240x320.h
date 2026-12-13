@@ -126,6 +126,17 @@ extern volatile uint32_t g_web_body_color;
 extern volatile uint32_t g_web_next_ctx;
 #define NEXT_CTX_RAW g_web_next_ctx
 
+/* Stock system config stub: +2 brightness %, +3 backlight auto-off, +4 backlight seconds
+ * (main.c's view_send_msg applies the Settings messages to it) */
+extern volatile uint8_t g_web_cfg[8];
+#define FW_CFG                 (g_web_cfg)
+#define fw_cfg_brightness()    ((uint32_t)FW_CFG[2])
+#define fw_cfg_bl_auto()       (FW_CFG[3] != 0u)
+#define fw_cfg_bl_time()       ((uint32_t)FW_CFG[4])
+static inline void fw_set_brightness(uint32_t v) { g_web_cfg[2] = (uint8_t)v; }
+static inline void fw_set_bl_auto(uint32_t on) { g_web_cfg[3] = (uint8_t)(on != 0u); }
+static inline void fw_set_bl_time(uint32_t v) { g_web_cfg[4] = (uint8_t)v; }
+
 /* Favorites / next track / Bluetooth stubs (main.c keeps a per-track demo favorite flag) */
 #define FW_NP_SUB_FAVORITE 6u
 extern bool web_fw_music_is_fav(void);

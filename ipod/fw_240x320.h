@@ -304,6 +304,18 @@ typedef struct {
 #define fw_stock_bat_obj() (FW_VIEW_CTX ? *(lv_obj_t **)(FW_VIEW_CTX + 0x08) : (lv_obj_t *)0)
 #define lv_obj_is_hidden(obj) ((*(const uint32_t *)((const uint8_t *)(obj) + 0x1C) & LV_OBJ_FLAG_HIDDEN) != 0u)
 
+/* Stock system config (yp3_2.0.43, RAM 0x8285C0; used by the Settings presenter at 0xD618EE..0xD61D74):
+ * +2 brightness % (10..100), +3 backlight auto-off enabled, +4 backlight-off delay in seconds (10..100).
+ * The setters apply the change (PWM / "backlight" stimer via set_backlight_auto 0xD53084) and save
+ * the config. CPU0 presenter task only. */
+#define FW_CFG                 ((volatile const uint8_t *)0x008285C0u)
+#define fw_cfg_brightness()    ((uint32_t)FW_CFG[2])
+#define fw_cfg_bl_auto()       (FW_CFG[3] != 0u)
+#define fw_cfg_bl_time()       ((uint32_t)FW_CFG[4])
+#define fw_set_brightness      FW_FN(0x00D67F80, void, (uint32_t pct))
+#define fw_set_bl_auto         FW_FN(0x00D67FD0, void, (uint32_t enable))
+#define fw_set_bl_time         FW_FN(0x00D68020, void, (uint32_t sec))
+
 /* Presenter message sender (CPU1 -> CPU0) */
 #define view_send_msg FW_FN(0x00D7CE28, void, (uint32_t page_id, uint32_t type, uint32_t sub_id, uint32_t ev))
 

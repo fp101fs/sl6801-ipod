@@ -10,6 +10,7 @@
 volatile uint32_t g_web_click_seq = 0xFFFFFFFEu;
 volatile uint32_t g_web_shot_ctx  = 0u;
 volatile uint32_t g_web_body_color = 0u;
+volatile uint8_t g_web_cfg[8] = {0, 0, 80, 1, 30, 0, 0, 0};
 volatile uint32_t g_web_next_ctx = 0u;
 static next_ctx_t g_next_ctx;
 static uint32_t   g_last_click_seq = 0xFFFFFFFEu;
@@ -261,6 +262,16 @@ void view_send_msg(uint32_t page_id, uint32_t type, uint32_t sub_id, uint32_t ev
         if (page_id == 3) populate_song_labels(g_list_offset);
         else if (page_id == 6) populate_list_labels(&g_artist, g_artists, NUM_ARTISTS, g_list_offset);
         else if (page_id == 7) populate_list_labels(&g_album, g_albums, NUM_ALBUMS, g_list_offset);
+        return;
+    }
+    if (page_id == 2 && type == 4 && ev == 4 && (sub_id & 0xFF00u) == 0x100u) {
+        g_web_cfg[2] = (uint8_t)sub_id; /* Settings -> Brightness */
+        return;
+    }
+    if (page_id == 2 && type == 4 && ev == 4 && (sub_id & 0xFF00u) == 0x200u) {
+        /* Settings -> Backlight (0 = Always On) */
+        if ((sub_id & 0xFFu) == 0u) g_web_cfg[3] = 0u;
+        else { g_web_cfg[3] = 1u; g_web_cfg[4] = (uint8_t)sub_id; }
         return;
     }
     if (type == 4 && ev == 4) {

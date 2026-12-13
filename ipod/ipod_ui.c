@@ -15,7 +15,9 @@
  */
 #include "fw_240x320.h"
 #include "gen/clickwheel.h"
+#include "gen/clickwheel_dark.h"
 #include "gen/album_default.h"
+#include "gen/album_dark.h"
 #include "gen/sprites.h"
 #include "gen/click_pcm.h"
 
@@ -86,6 +88,8 @@ typedef struct {
 #define BLK_PATH        "0:\\ipod_thumbs_down.bin"
 #define THUMBS_DOWN_SUB 0x41u /* Now Playing (page 4): block the current track */
 #define CLEAR_BLK_SUB   7u    /* Music menu (page 2): clear the thumbs-down list */
+#define BRIGHT_SUB      0x100u /* Music menu (page 2): | brightness % (10..100) */
+#define BACKLIGHT_SUB   0x200u /* Music menu (page 2): | backlight seconds (10..100), 0 = Always On */
 #define AUTO_SKIP_MAX   50u
 
 static inline next_ctx_t *get_next_ctx(void)
@@ -225,11 +229,12 @@ static const body_theme_t BODY_THEMES[] = {
 enum { MENU_ROOT = 0, MENU_MUSIC = 1, MENU_SETTINGS = 2 };
 
 /* UI prefs live in a reserved RAM slot (no writable globals allowed):
- * 0xB0D70000 | menu_view << 8 | body color idx. Defaults to Black + root "iPod" menu. */
+ * 0xB0D70000 | dark << 15 | menu_view << 8 | body color idx. Defaults to Black, dark screen, root "iPod" menu. */
+#define PREF_DARK 0x8000u
 static uint32_t ui_prefs(void)
 {
     uint32_t raw = BODY_COLOR_RAW;
-    return ((raw & 0xFFFF0000u) == BODY_COLOR_MAGIC) ? (raw & 0xFFFFu) : 0u;
+    return ((raw & 0xFFFF0000u) == BODY_COLOR_MAGIC) ? (raw & 0xFFFFu) : PREF_DARK; /* default: dark screen */
 }
 
 static uint32_t body_color_idx(void)
@@ -240,19 +245,80 @@ static uint32_t body_color_idx(void)
 
 static uint8_t menu_view_get(void)
 {
-    uint32_t v = (ui_prefs() >> 8) & 0xFFu;
+    uint32_t v = (ui_prefs() >> 8) & 0x7Fu;
     return (v <= MENU_SETTINGS) ? (uint8_t)v : (uint8_t)MENU_ROOT;
 }
 
+static bool dark_mode(void)
+{
+    return (ui_prefs() & PREF_DARK) != 0u;
+}
+
+static void ui_prefs_write(uint32_t color_idx, uint8_t view, bool dark)
+{
+    BODY_COLOR_RAW = BODY_COLOR_MAGIC | (dark ? PREF_DARK : 0u) | ((uint32_t)(view & 0x7Fu) << 8) | (color_idx & 0xFFu);
+}
+
+/* Keeps the dark-mode bit */
 static void ui_prefs_set(uint32_t color_idx, uint8_t view)
 {
-    BODY_COLOR_RAW = BODY_COLOR_MAGIC | ((uint32_t)view << 8) | (color_idx & 0xFFu);
+    ui_prefs_write(color_idx, view, dark_mode());
 }
 
 static lv_color_t accent_color(void)
 {
     const body_theme_t *t = &BODY_THEMES[body_color_idx()];
+    if (dark_mode()) {
+        /* Accents are tuned for the white LCD: lift them 55% toward white for the black one */
+        return lv_rgb((uint8_t)(t->ra + ((255 - t->ra) * 55) / 100),
+                      (uint8_t)(t->ga + ((255 - t->ga) * 55) / 100),
+                      (uint8_t)(t->ba + ((255 - t->ba) * 55) / 100));
+    }
     return lv_rgb(t->ra, t->ga, t->ba);
+}
+
+/* ---------------------------------------------------------------- Screen theme (light / dark)
+ * Every LCD / click wheel color lives here. apply_screen_theme() pushes the active set onto the
+ * shell, so toggling Settings -> Dark Mode restyles the open page live. Colors are 0xRRGGBB. */
+typedef struct {
+    uint32_t lcd_bg, lcd_border;
+    uint32_t hdr_top, hdr_bot, hdr_line, hdr_text;
+    uint32_t bat_border, bat_top, bat_bot, bat_text;
+    uint32_t bat_ok_top, bat_ok_bot, bat_low_top, bat_low_bot;
+    uint32_t row_text, row_chev, trk_bg, trk_border;
+    uint32_t np_count, np_title, np_artist, np_time;
+    uint8_t bar_corner[3], bar_border[3];
+} screen_theme_t;
+
+static const screen_theme_t SCREEN_THEMES[2] = {
+    { /* Light: classic white LCD */
+        0xFFFFFF, 0x101418,
+        0xF3F5F8, 0xC6CCD6, 0x929AA6, 0x14181E,
+        0x424C58, 0xF4F7FA, 0xD2D8E0, 0x101418,
+        0x9CF08E, 0x38B43C, 0xFF8C7C, 0xD83024,
+        0x14181F, 0x9AA4B2, 0xE8ECF2, 0xB8C0CC,
+        0x282E36, 0x101216, 0x404854, 0x181C22,
+        {0xFF, 0xFF, 0xFF}, {0xA4, 0xAE, 0xBC},
+    },
+    { /* Dark: black LCD, bright text (white text on the battery fill needs the deeper greens/reds) */
+        0x000000, 0x30343A,
+        0x2A2E35, 0x121418, 0x3C424C, 0xF2F4F7,
+        0xA8B0BC, 0x1C1F24, 0x101215, 0xFFFFFF,
+        0x23883A, 0x0F5A1C, 0xC8322A, 0x7A120E,
+        0xEEF1F5, 0x6E7886, 0x16181C, 0x3A404A,
+        0xA8B2BE, 0xFFFFFF, 0xB4BCC8, 0xE4E8EE,
+        {0x00, 0x00, 0x00}, {0x3A, 0x40, 0x4A},
+    },
+};
+
+static const screen_theme_t *screen_theme(void)
+{
+    return &SCREEN_THEMES[dark_mode() ? 1 : 0];
+}
+
+static lv_color_t hexc(uint32_t v)
+{
+    return lv_rgb((uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v);
 }
 
 static void apply_body_color(lv_obj_t *root)
@@ -285,6 +351,12 @@ typedef struct {
     lv_obj_t *hdr_title;  /* centered header title label */
 
     lv_obj_t *root;       /* 240x320 anodized metallic shell (Body Color theme) */
+    lv_obj_t *lcd;        /* framed LCD (light / dark screen theme) */
+    lv_obj_t *hdr;        /* header bar */
+    lv_obj_t *bat_box;    /* header battery outline */
+    lv_obj_t *bat_nub;    /* header battery nub */
+    lv_obj_t *wheel;      /* Click Wheel image (light / dark) */
+    lv_obj_t *sb_trk;     /* list scrollbar track */
     lv_obj_t *lcd_body;   /* lv_anim horizontal-sliding content pane */
     lv_obj_t *wheel_glow; /* baked INDEXED_4BIT Click Wheel quadrant press glow */
     lv_obj_t *ico_state;  /* baked INDEXED_4BIT header Play/Pause sprite */
@@ -300,6 +372,11 @@ typedef struct {
     bool slide_done;
 
     uint8_t auto_skips;   /* consecutive blocked tracks skipped (stops if everything is blocked) */
+
+    /* Settings values sent to CPU0 but not yet in the stock config (shown meanwhile; 0 = none) */
+    uint8_t pend_bright;  /* brightness % */
+    uint8_t pend_bl;      /* backlight seconds + 1 (1 = Always On) */
+    uint32_t pend_set_ms;
 
     /* Deferred playback message (waits for ClickTask to close /dev/audio0 before FLAC/MP3 starts) */
     bool pending_msg;
@@ -320,6 +397,7 @@ typedef struct {
     uint32_t last_step_ms;
     int16_t down_x;
     int16_t down_y;
+    bool center_long;     /* center button was long-pressed (thumbs down): ignore its release */
 
     /* Now Playing widgets & direct 60 FPS RAM pixel buffers */
     lv_obj_t *lbl_count;
@@ -393,8 +471,10 @@ static void set_pal(uint8_t *pal, uint8_t idx, uint8_t r, uint8_t g, uint8_t b)
 static void init_bar_palette(uint8_t *buf)
 {
     rom_memset(buf, 0, 1024u);
-    set_pal(buf, 0, 0xFF, 0xFF, 0xFF); /* white corner */
-    set_pal(buf, 1, 0xA4, 0xAE, 0xBC); /* recessed metallic border */
+    const screen_theme_t *th = screen_theme();
+    bool dark = dark_mode();
+    set_pal(buf, 0, th->bar_corner[0], th->bar_corner[1], th->bar_corner[2]); /* corner = LCD background */
+    set_pal(buf, 1, th->bar_border[0], th->bar_border[1], th->bar_border[2]); /* recessed border */
 
     /* Indices 2..12: Glossy silver-white empty track gradient (11 rows) */
     static const uint8_t trk_r[BAR_H] = {0xD4, 0xDC, 0xE6, 0xEE, 0xF4, 0xF8, 0xFA, 0xFC, 0xFC, 0xFA, 0xF2};
@@ -406,8 +486,12 @@ static void init_bar_palette(uint8_t *buf)
     static const uint8_t aq_g[BAR_H]  = {0xD8, 0xC6, 0xB4, 0xA2, 0x90, 0x7C, 0x76, 0x7A, 0x86, 0x98, 0xAE};
     static const uint8_t aq_b[BAR_H]  = {0xFF, 0xFC, 0xF8, 0xF2, 0xEC, 0xE2, 0xDC, 0xE0, 0xE6, 0xEE, 0xF6};
 
+    /* Dark mode: charcoal recessed groove (darker at the top, like the light one) */
+    static const uint8_t trk_dk[BAR_H] = {0x10, 0x14, 0x18, 0x1C, 0x20, 0x24, 0x26, 0x28, 0x28, 0x26, 0x22};
+
     for (int y = 0; y < BAR_H; y++) {
-        set_pal(buf, (uint8_t)(2 + y), trk_r[y], trk_g[y], trk_b[y]);
+        if (dark) set_pal(buf, (uint8_t)(2 + y), trk_dk[y], (uint8_t)(trk_dk[y] + 2), (uint8_t)(trk_dk[y] + 6));
+        else      set_pal(buf, (uint8_t)(2 + y), trk_r[y], trk_g[y], trk_b[y]);
         uint8_t r = aq_r[y], g = aq_g[y], b = aq_b[y];
         set_pal(buf, (uint8_t)(16 + y), r, g, b);
         /* Indices 32..42: Bright specular glass sheen (+42% toward white) */
@@ -478,10 +562,16 @@ static void render_aqua_bar(ipod_ui_t *ui)
     lv_obj_invalidate(ui->img_bar);
 }
 
+/* Default cover baked on the LCD background color (white or black) */
+static const lv_img_dsc_t *album_art_src(void)
+{
+    return dark_mode() ? &img_album_dark : &img_album_default;
+}
+
 static void render_album_sheen(ipod_ui_t *ui)
 {
     if (!ui->art_buf) return;
-    const uint8_t *src = img_album_default_map + 1024u;
+    const uint8_t *src = album_art_src()->data + 1024u;
     uint8_t *dst = ui->art_buf + 1024u;
     rom_memcpy(dst, src, (size_t)(ALBUM_ART_W * ALBUM_ART_H));
 
@@ -547,9 +637,10 @@ static void apply_row_marquee(ipod_ui_t *ui, int8_t idx)
 static void apply_row_colors(ipod_ui_t *ui, int8_t vis)
 {
     if (vis == ui->vis_idx) return;
+    const screen_theme_t *th = screen_theme();
     lv_color_t white = lv_rgb(0xFF, 0xFF, 0xFF);
-    lv_color_t dark  = lv_rgb(0x14, 0x18, 0x1F);
-    lv_color_t gray  = lv_rgb(0x9A, 0xA4, 0xB2);
+    lv_color_t dark  = hexc(th->row_text);
+    lv_color_t gray  = hexc(th->row_chev);
     /* Only update the previously highlighted row and newly highlighted row (leaner redraws!) */
     if (ui->vis_idx >= 0 && ui->vis_idx < ROW_COUNT) {
         lv_obj_set_style_text_color(ui->row_lbl[ui->vis_idx], dark, 0);
@@ -565,12 +656,92 @@ static void apply_row_colors(ipod_ui_t *ui, int8_t vis)
 /* ---------------------------------------------------------------- Page 2 sub-menus
  *   iPod     : Music, Settings, Shuffle Songs
  *   Music    : the stock music list (All songs, Last played, Artists, Albums, Favorites, Music folder)
- *   Settings : Body Color (cycles), Clear Thumbs Down */
+ *   Settings : Body Color (cycles), Dark Mode (toggles), Brightness (cycles), Backlight (cycles),
+ *              Clear Thumbs Down */
 static const char *const ROOT_ITEMS[] = {"Music", "Settings", "Shuffle Songs"};
 #define ROOT_ITEM_COUNT 3
 #define ROOT_IDX_MUSIC    0
 #define ROOT_IDX_SETTINGS 1
 #define ROOT_IDX_SHUFFLE  2
+#define SET_IDX_BODY  0
+#define SET_IDX_DARK  1
+#define SET_IDX_BRIGHT 2
+#define SET_IDX_BL    3
+#define SET_IDX_CLEAR 4
+#define SET_ITEM_COUNT 5
+
+/* Brightness and backlight timer steps (stock config accepts 10..100) */
+static const uint8_t BRIGHT_STEPS[] = {20, 40, 60, 80, 100};
+static const uint8_t BL_STEPS[] = {10, 20, 30, 60, 100}; /* seconds; then Always On */
+
+/* Value shown for a setting: the pending one until the stock config catches up (or 1.5 s pass) */
+static bool pend_live(ipod_ui_t *ui, uint32_t cfg_val, uint8_t pend)
+{
+    if (pend == 0u) return false;
+    if (cfg_val == pend || (lv_tick_get() - ui->pend_set_ms) > 1500u) return false;
+    return true;
+}
+
+static uint32_t ui_brightness(ipod_ui_t *ui)
+{
+    uint32_t v = fw_cfg_brightness();
+    if (pend_live(ui, v, ui->pend_bright)) return ui->pend_bright;
+    ui->pend_bright = 0u;
+    return (v >= 10u && v <= 100u) ? v : 100u;
+}
+
+/* Backlight-off delay in seconds, 0 = Always On */
+static uint32_t ui_backlight(ipod_ui_t *ui)
+{
+    uint32_t t = fw_cfg_bl_time();
+    uint32_t v = fw_cfg_bl_auto() ? ((t >= 10u && t <= 100u) ? t : 30u) : 0u;
+    if (pend_live(ui, v + 1u, ui->pend_bl)) return (uint32_t)ui->pend_bl - 1u;
+    ui->pend_bl = 0u;
+    return v;
+}
+
+static void settings_brightness_next(ipod_ui_t *ui)
+{
+    uint32_t cur = ui_brightness(ui), next = BRIGHT_STEPS[0];
+    for (uint32_t i = 0; i < sizeof(BRIGHT_STEPS); i++) {
+        if (BRIGHT_STEPS[i] > cur) { next = BRIGHT_STEPS[i]; break; }
+    }
+    ui->pend_bright = (uint8_t)next;
+    ui->pend_set_ms = lv_tick_get();
+    view_send_msg(2, 4, BRIGHT_SUB | next, 4); /* CPU0 hook applies + saves it */
+}
+
+static void settings_backlight_next(ipod_ui_t *ui)
+{
+    uint32_t cur = ui_backlight(ui), next = 0u; /* past the last step: Always On */
+    if (cur == 0u) {
+        next = BL_STEPS[0];
+    } else {
+        for (uint32_t i = 0; i < sizeof(BL_STEPS); i++) {
+            if (BL_STEPS[i] > cur) { next = BL_STEPS[i]; break; }
+        }
+    }
+    ui->pend_bl = (uint8_t)(next + 1u);
+    ui->pend_set_ms = lv_tick_get();
+    view_send_msg(2, 4, BACKLIGHT_SUB | next, 4);
+}
+
+/* "Brightness: 60%", "Backlight: 30 sec", "Backlight: Always On" */
+static const char *setting_label(char *buf, const char *name, uint32_t v, const char *unit)
+{
+    size_t j = 0;
+    for (; name[j]; j++) buf[j] = name[j];
+    if (!unit) {
+        static const char on[] = "Always On";
+        for (size_t k = 0; on[k]; k++) buf[j++] = on[k];
+    } else {
+        fmt_u32(buf + j, v, 1);
+        j += rom_strlen(buf + j);
+        for (size_t k = 0; unit[k]; k++) buf[j++] = unit[k];
+    }
+    buf[j] = '\0';
+    return buf;
+}
 
 static const char *menu_title(uint8_t view)
 {
@@ -583,7 +754,7 @@ static const char *menu_title(uint8_t view)
 static int menu_count(const ipod_ui_t *ui)
 {
     if (ui->menu_view == MENU_ROOT) return ROOT_ITEM_COUNT;
-    if (ui->menu_view == MENU_SETTINGS) return 2;
+    if (ui->menu_view == MENU_SETTINGS) return SET_ITEM_COUNT;
     return count_valid_rows(2);
 }
 
@@ -628,6 +799,8 @@ static void update_list_colors(ipod_ui_t *ui, bool snap_pill)
 
 static void click_trigger(void);
 static void sync_list_labels(ipod_ui_t *ui);
+static void apply_screen_theme(ipod_ui_t *ui);
+static void thumbs_down(ipod_ui_t *ui);
 static void send_msg_after_click_close(ipod_ui_t *ui, uint32_t page, uint32_t type, uint32_t sub, uint32_t ev);
 
 static void list_step(ipod_ui_t *ui, int dir, bool fast)
@@ -740,9 +913,22 @@ static void list_select(ipod_ui_t *ui, int8_t row_idx)
         } else {
             send_msg_after_click_close(ui, 2, 4, 6u, 4); /* Custom sub_id 6: Shuffle Songs (CPU0 hook) */
         }
-    } else if (ui->menu_view == MENU_SETTINGS && virt == 1) {
+    } else if (ui->menu_view == MENU_SETTINGS && virt == SET_IDX_CLEAR) {
         view_send_msg(2, 4, CLEAR_BLK_SUB, 4); /* CPU0 hook deletes the list file */
         click_trigger();
+    } else if (ui->menu_view == MENU_SETTINGS && virt == SET_IDX_BRIGHT) {
+        settings_brightness_next(ui);
+        click_trigger();
+        sync_list_labels(ui);
+    } else if (ui->menu_view == MENU_SETTINGS && virt == SET_IDX_BL) {
+        settings_backlight_next(ui);
+        click_trigger();
+        sync_list_labels(ui);
+    } else if (ui->menu_view == MENU_SETTINGS && virt == SET_IDX_DARK) {
+        ui_prefs_write(body_color_idx(), ui->menu_view, !dark_mode());
+        apply_screen_theme(ui);
+        click_trigger();
+        sync_list_labels(ui);
     } else if (ui->menu_view == MENU_SETTINGS) {
         /* Body Color cycles in place */
         ui_prefs_set((body_color_idx() + 1u) % BODY_THEME_COUNT, ui->menu_view);
@@ -848,6 +1034,7 @@ static void wheel_event_cb(lv_event_t *e)
     if (code == LV_EVENT_PRESSED) {
         ui->wheel_down = true;
         ui->wheel_scrolled = false;
+        ui->center_long = false;
         ui->accum_angle = 0.0f;
         ui->ang_vel = 0.0f;
         ui->prev_tick_ms = lv_tick_get();
@@ -921,12 +1108,19 @@ static void wheel_event_cb(lv_event_t *e)
                 }
             }
         }
+    } else if (code == LV_EVENT_LONG_PRESSED && ui->wheel_down && ui->wheel_in_center && ui->is_play) {
+        /* Now Playing: hold the center button -> thumbs down (its release is swallowed) */
+        ui->center_long = true;
+        show_quadrant_glow(ui, 0);
+        thumbs_down(ui);
     } else if (code == LV_EVENT_RELEASED && ui->wheel_down) {
         ui->wheel_down = false;
         show_quadrant_glow(ui, 0);
 
         if (ui->wheel_in_center) {
-            if (ui->is_play) {
+            if (ui->center_long) {
+                ui->center_long = false; /* already handled as thumbs down */
+            } else if (ui->is_play) {
                 view_send_msg(4, 1, 0, 0x14); /* Music Settings */
             } else {
                 list_select(ui, ui->sel_idx); /* Select item */
@@ -991,7 +1185,10 @@ static void set_heart(ipod_ui_t *ui, bool fav)
 {
     ui->fav_shown = fav;
     ui->fav_known = true;
-    if (ui->img_heart) lv_img_set_src(ui->img_heart, fav ? &img_heart_on : &img_heart_off);
+    if (ui->img_heart) {
+        bool dk = dark_mode();
+        lv_img_set_src(ui->img_heart, fav ? (dk ? &img_heart_on_dk : &img_heart_on) : (dk ? &img_heart_off_dk : &img_heart_off));
+    }
 }
 
 static bool point_in_cover(lv_obj_t *art, int16_t px, int16_t py)
@@ -1032,16 +1229,11 @@ static void art_tap_cb(lv_event_t *e)
     ui->next_due_ms = lv_tick_get() + 300u;
 }
 
-/* Long-press the cover: thumbs down (CPU0 adds the track to the list), then skip to the next track */
-static void art_long_cb(lv_event_t *e)
+/* Thumbs down (Now Playing, long-press the Click Wheel center button):
+ * CPU0 adds the track to the list, then skip to the next track */
+static void thumbs_down(ipod_ui_t *ui)
 {
-    ipod_ui_t *ui = (ipod_ui_t *)e->user_data;
-    if (!ui || !ui->is_play) return;
-    void *indev = lv_indev_get_act();
-    if (!indev) return;
-    int16_t px, py;
-    lv_indev_read_point(indev, &px, &py);
-    if (!point_in_cover(ui->img_art, px, py)) return;
+    if (!ui->is_play) return;
     view_send_msg(4, 5, THUMBS_DOWN_SUB, 4);
     click_trigger();
     lv_label_set_text(ui->lbl_next, "Thumbs down: skipping");
@@ -1155,13 +1347,10 @@ static void update_battery(ipod_ui_t *ui, bool force)
     if (w < 1) w = 1;
     lv_obj_set_width(ui->bat_fill, w);
     if (low_changed) {
-        if (pct <= 20) {
-            lv_obj_set_style_bg_color(ui->bat_fill, lv_rgb(0xFF, 0x8C, 0x7C), 0);
-            lv_obj_set_style_bg_grad_color(ui->bat_fill, lv_rgb(0xD8, 0x30, 0x24), 0);
-        } else {
-            lv_obj_set_style_bg_color(ui->bat_fill, lv_rgb(0x9C, 0xF0, 0x8E), 0);
-            lv_obj_set_style_bg_grad_color(ui->bat_fill, lv_rgb(0x38, 0xB4, 0x3C), 0);
-        }
+        const screen_theme_t *th = screen_theme();
+        bool low = pct <= 20;
+        lv_obj_set_style_bg_color(ui->bat_fill, hexc(low ? th->bat_low_top : th->bat_ok_top), 0);
+        lv_obj_set_style_bg_grad_color(ui->bat_fill, hexc(low ? th->bat_low_bot : th->bat_ok_bot), 0);
     }
 
     char *b = ui->bat_txt;
@@ -1173,25 +1362,23 @@ static void update_battery(ipod_ui_t *ui, bool force)
 
 static void build_battery(ipod_ui_t *ui, lv_obj_t *hdr)
 {
-    /* Metallic outline */
+    /* Metallic outline (colors from the screen theme) */
     lv_obj_t *bat = lv_obj_create(hdr);
+    ui->bat_box = bat;
     style_clean_box(bat);
     lv_obj_set_pos(bat, BODY_W - BAT_W - 5, (HDR_H - 1 - BAT_H) / 2);
     lv_obj_set_size(bat, BAT_W, BAT_H);
     lv_obj_set_style_radius(bat, 3, 0);
     lv_obj_set_style_border_width(bat, 1, 0);
-    lv_obj_set_style_border_color(bat, lv_rgb(0x42, 0x4C, 0x58), 0);
-    lv_obj_set_style_bg_color(bat, lv_rgb(0xF4, 0xF7, 0xFA), 0);
-    lv_obj_set_style_bg_grad_color(bat, lv_rgb(0xD2, 0xD8, 0xE0), 0);
     lv_obj_set_style_bg_grad_dir(bat, LV_GRAD_DIR_VER, 0);
 
     /* Right nub */
     lv_obj_t *nub = lv_obj_create(hdr);
+    ui->bat_nub = nub;
     style_clean_box(nub);
     lv_obj_set_pos(nub, BODY_W - 5, (HDR_H - 1 - 7) / 2);
     lv_obj_set_size(nub, 2, 7);
     lv_obj_set_style_radius(nub, 1, 0);
-    lv_obj_set_style_bg_color(nub, lv_rgb(0x42, 0x4C, 0x58), 0);
 
     /* Glossy level fill (inside the 1px border with a 1px gap) */
     ui->bat_fill = lv_obj_create(bat);
@@ -1202,11 +1389,83 @@ static void build_battery(ipod_ui_t *ui, lv_obj_t *hdr)
     lv_obj_set_style_bg_grad_dir(ui->bat_fill, LV_GRAD_DIR_VER, 0);
 
     /* Percent number, centered over the fill */
-    ui->bat_lbl = make_label(bat, "", lv_rgb(0x10, 0x14, 0x18), LV_TEXT_ALIGN_CENTER);
+    ui->bat_lbl = make_label(bat, "", hexc(screen_theme()->bat_text), LV_TEXT_ALIGN_CENTER);
     lv_obj_align(ui->bat_lbl, LV_ALIGN_CENTER, 0, 0);
 
     ui->bat_pct = -1;
     update_battery(ui, true);
+}
+
+/* ---------------------------------------------------------------- Apply light / dark screen theme
+ * Called once after the shell is built and again when Settings -> Dark Mode is toggled. */
+static const lv_img_dsc_t *state_icon(bool paused)
+{
+    if (dark_mode()) return paused ? &img_ico_pause_dk : &img_ico_play_dk;
+    return paused ? &img_ico_pause : &img_ico_play;
+}
+
+static void set_color_if(lv_obj_t *o, uint32_t rgb)
+{
+    if (o) lv_obj_set_style_text_color(o, hexc(rgb), 0);
+}
+
+static void apply_screen_theme(ipod_ui_t *ui)
+{
+    const screen_theme_t *th = screen_theme();
+
+    lv_obj_set_style_bg_color(ui->lcd, hexc(th->lcd_bg), 0);
+    lv_obj_set_style_border_color(ui->lcd, hexc(th->lcd_border), 0);
+    lv_obj_set_style_bg_color(ui->lcd_body, hexc(th->lcd_bg), 0);
+
+    lv_obj_set_style_bg_color(ui->hdr, hexc(th->hdr_top), 0);
+    lv_obj_set_style_bg_grad_color(ui->hdr, hexc(th->hdr_bot), 0);
+    lv_obj_set_style_border_color(ui->hdr, hexc(th->hdr_line), 0);
+    set_color_if(ui->hdr_title, th->hdr_text);
+    lv_img_set_src(ui->ico_state, state_icon(ui->is_paused));
+
+    lv_obj_set_style_border_color(ui->bat_box, hexc(th->bat_border), 0);
+    lv_obj_set_style_bg_color(ui->bat_box, hexc(th->bat_top), 0);
+    lv_obj_set_style_bg_grad_color(ui->bat_box, hexc(th->bat_bot), 0);
+    lv_obj_set_style_bg_color(ui->bat_nub, hexc(th->bat_border), 0);
+    set_color_if(ui->bat_lbl, th->bat_text);
+    ui->bat_pct = -1; /* re-pick the fill gradient */
+    update_battery(ui, true);
+
+    if (ui->wheel) lv_img_set_src(ui->wheel, dark_mode() ? &img_clickwheel_dark : &img_clickwheel);
+
+    if (ui->is_play) {
+        set_color_if(ui->lbl_count, th->np_count);
+        set_color_if(ui->lbl_title, th->np_title);
+        if (ui->lbl_next) lv_obj_set_style_text_color(ui->lbl_next, accent_color(), 0);
+        set_color_if(ui->lbl_artist, th->np_artist);
+        set_color_if(ui->lbl_elapsed, th->np_time);
+        set_color_if(ui->lbl_remain, th->np_time);
+        if (ui->fav_known) set_heart(ui, ui->fav_shown);
+        else if (ui->img_heart) lv_img_set_src(ui->img_heart, dark_mode() ? &img_heart_off_dk : &img_heart_off);
+        if (ui->art_buf) {
+            rom_memcpy(ui->art_buf, album_art_src()->data, 1024u); /* palette; pixels follow in render */
+            render_album_sheen(ui);
+        } else if (ui->img_art) {
+            lv_img_set_src(ui->img_art, album_art_src());
+        }
+        if (ui->bar_buf) {
+            init_bar_palette(ui->bar_buf);
+            render_aqua_bar(ui);
+        }
+    } else {
+        if (ui->sb_trk) {
+            lv_obj_set_style_bg_color(ui->sb_trk, hexc(th->trk_bg), 0);
+            lv_obj_set_style_border_color(ui->sb_trk, hexc(th->trk_border), 0);
+        }
+        /* Repaint every row in the normal color, then re-highlight the selected one */
+        for (int i = 0; i < ROW_COUNT; i++) {
+            set_color_if(ui->row_lbl[i], th->row_text);
+            set_color_if(ui->row_chev[i], th->row_chev);
+        }
+        int8_t vis = ui->vis_idx;
+        ui->vis_idx = -1;
+        apply_row_colors(ui, vis);
+    }
 }
 
 static void ipod_timer_cb(lv_timer_t *t)
@@ -1253,7 +1512,7 @@ static void ipod_timer_cb(lv_timer_t *t)
         if (!ui->last_paused_known || paused != ui->is_paused) {
             ui->is_paused = paused;
             ui->last_paused_known = true;
-            lv_img_set_src(ui->ico_state, paused ? &img_ico_pause : &img_ico_play);
+            lv_img_set_src(ui->ico_state, state_icon(paused));
             render_album_sheen(ui);
         }
 
@@ -1428,13 +1687,21 @@ static const char *clear_blk_label(char *buf)
 static void sync_list_labels(ipod_ui_t *ui)
 {
     char clear_buf[32];
+    char set_buf[32];
     for (int i = 0; i < ROW_COUNT; i++) {
         const char *txt;
         if (ui->page_id == 2) {
             int virt = (int)ui->menu_top + i;
             if (virt >= menu_count(ui)) txt = "";
             else if (ui->menu_view == MENU_ROOT) txt = ROOT_ITEMS[virt];
-            else if (ui->menu_view == MENU_SETTINGS && virt == 1) txt = clear_blk_label(clear_buf);
+            else if (ui->menu_view == MENU_SETTINGS && virt == SET_IDX_CLEAR) txt = clear_blk_label(clear_buf);
+            else if (ui->menu_view == MENU_SETTINGS && virt == SET_IDX_BRIGHT)
+                txt = setting_label(set_buf, "Brightness: ", ui_brightness(ui), "%");
+            else if (ui->menu_view == MENU_SETTINGS && virt == SET_IDX_BL) {
+                uint32_t bl = ui_backlight(ui);
+                txt = setting_label(set_buf, "Backlight: ", bl, bl ? " sec" : (const char *)0);
+            }
+            else if (ui->menu_view == MENU_SETTINGS && virt == SET_IDX_DARK) txt = dark_mode() ? "Dark Mode: On" : "Dark Mode: Off";
             else if (ui->menu_view == MENU_SETTINGS) txt = BODY_THEMES[body_color_idx()].label;
             else txt = lv_label_get_text_fast(get_stock_row_label(2, virt));
         } else {
@@ -1526,30 +1793,28 @@ static void build_ipod_shell(lv_obj_t *stock_container, uint8_t page_id, const c
     lv_obj_add_event_cb(root, ipod_delete_cb, LV_EVENT_DELETE, ui);
 
     /* 2. Framed White iPod LCD (228x142 with crisp 2px black bezel) */
+    /* (all LCD / wheel colors come from apply_screen_theme() at the end) */
     lv_obj_t *lcd = lv_obj_create(root);
+    ui->lcd = lcd;
     style_clean_box(lcd);
     lv_obj_set_pos(lcd, LCD_X, LCD_Y);
     lv_obj_set_size(lcd, LCD_W, LCD_H);
-    lv_obj_set_style_bg_color(lcd, lv_rgb(0xFF, 0xFF, 0xFF), 0);
     lv_obj_set_style_radius(lcd, 6, 0);
     lv_obj_set_style_border_width(lcd, 2, 0);
-    lv_obj_set_style_border_color(lcd, lv_rgb(0x10, 0x14, 0x18), 0);
 
     /* 3. Classic iPod Brushed-Silver Top Header Bar */
     lv_obj_t *hdr = lv_obj_create(lcd);
+    ui->hdr = hdr;
     style_clean_box(hdr);
     lv_obj_set_pos(hdr, 0, 0);
     lv_obj_set_size(hdr, BODY_W, HDR_H);
-    lv_obj_set_style_bg_color(hdr, lv_rgb(0xF3, 0xF5, 0xF8), 0);
-    lv_obj_set_style_bg_grad_color(hdr, lv_rgb(0xC6, 0xCC, 0xD6), 0);
     lv_obj_set_style_bg_grad_dir(hdr, LV_GRAD_DIR_VER, 0);
     lv_obj_set_style_border_width(hdr, 1, 0);
     lv_obj_set_style_border_side(hdr, LV_BORDER_SIDE_BOTTOM, 0);
-    lv_obj_set_style_border_color(hdr, lv_rgb(0x92, 0x9A, 0xA6), 0);
 
     /* Left baked INDEXED_4BIT Play/Pause sprite */
     ui->ico_state = lv_img_create(hdr);
-    lv_img_set_src(ui->ico_state, &img_ico_play);
+    lv_img_set_src(ui->ico_state, state_icon(false));
     lv_obj_set_pos(ui->ico_state, 6, 4);
 
     /* Centered header title */
@@ -1568,7 +1833,6 @@ static void build_ipod_shell(lv_obj_t *stock_container, uint8_t page_id, const c
     style_clean_box(body);
     lv_obj_set_pos(body, 120, HDR_H);
     lv_obj_set_size(body, BODY_W, BODY_H);
-    lv_obj_set_style_bg_color(body, lv_rgb(0xFF, 0xFF, 0xFF), 0);
     start_slide_in(ui);
 
     if (is_play) {
@@ -1585,23 +1849,22 @@ static void build_ipod_shell(lv_obj_t *stock_container, uint8_t page_id, const c
             ui->art_buf = (uint8_t *)lv_mem_alloc(ALBUM_ART_BYTES);
         }
         if (ui->art_buf) {
-            rom_memcpy(ui->art_buf, img_album_default_map, ALBUM_ART_BYTES);
+            rom_memcpy(ui->art_buf, album_art_src()->data, ALBUM_ART_BYTES);
             ui->art_dsc.header = LV_IMG_HEADER(LV_IMG_CF_INDEXED_8BIT, ALBUM_ART_W, ALBUM_ART_H);
             ui->art_dsc.data_size = ALBUM_ART_BYTES;
             ui->art_dsc.data = ui->art_buf;
             lv_img_set_src(ui->img_art, &ui->art_dsc);
         } else {
-            lv_img_set_src(ui->img_art, &img_album_default);
+            lv_img_set_src(ui->img_art, album_art_src());
         }
 
-        /* Tap the skewed album-art cover to toggle Favorite */
+        /* Tap the skewed album-art cover to toggle Favorite (thumbs down = hold the wheel's center) */
         lv_obj_add_flag(ui->img_art, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(ui->img_art, art_tap_cb, LV_EVENT_CLICKED, ui);
-        lv_obj_add_event_cb(ui->img_art, art_long_cb, LV_EVENT_LONG_PRESSED, ui);
 
         /* Favorite heart over the cover's bottom-right corner (cover corner = art-local (58, 52)) */
         ui->img_heart = lv_img_create(body);
-        lv_img_set_src(ui->img_heart, &img_heart_off);
+        lv_img_set_src(ui->img_heart, dark_mode() ? &img_heart_off_dk : &img_heart_off);
         lv_obj_set_pos(ui->img_heart, 6 + ART_COVER_X1 - 7, 17 + ART_COVER_BOT_R - 7);
         lv_obj_add_flag(ui->img_heart, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(ui->img_heart, art_tap_cb, LV_EVENT_CLICKED, ui);
@@ -1663,12 +1926,11 @@ static void build_ipod_shell(lv_obj_t *stock_container, uint8_t page_id, const c
 
         /* Classic iPod right-edge recessed scrollbar track & smooth Aqua thumb */
         lv_obj_t *sb_trk = lv_obj_create(body);
+        ui->sb_trk = sb_trk;
         style_clean_box(sb_trk);
         lv_obj_set_pos(sb_trk, SCROLL_X, 2);
         lv_obj_set_size(sb_trk, SCROLL_W, SCROLL_H);
-        lv_obj_set_style_bg_color(sb_trk, lv_rgb(0xE8, 0xEC, 0xF2), 0);
         lv_obj_set_style_border_width(sb_trk, 1, 0);
-        lv_obj_set_style_border_color(sb_trk, lv_rgb(0xB8, 0xC0, 0xCC), 0);
         lv_obj_set_style_radius(sb_trk, 2, 0);
 
         ui->scroll_thumb = lv_obj_create(sb_trk);
@@ -1701,7 +1963,7 @@ static void build_ipod_shell(lv_obj_t *stock_container, uint8_t page_id, const c
 
     /* 5. Iconic White & Blue Click Wheel (156x156 pre-rendered anti-aliased) */
     lv_obj_t *wheel = lv_img_create(root);
-    lv_img_set_src(wheel, &img_clickwheel);
+    ui->wheel = wheel;
     lv_obj_set_pos(wheel, WHEEL_X, WHEEL_Y);
 
     /* Baked INDEXED_4BIT Click Wheel quadrant tactile press glow (55% opacity) */
@@ -1718,6 +1980,9 @@ static void build_ipod_shell(lv_obj_t *stock_container, uint8_t page_id, const c
     lv_obj_set_style_bg_opa(touch, 0, 0);
     lv_obj_add_flag(touch, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(touch, wheel_event_cb, LV_EVENT_ALL, ui);
+
+    /* Light / dark colors for the LCD, header, battery, lists, Now Playing and Click Wheel */
+    apply_screen_theme(ui);
 
     /* 6. Start 10ms (~100 Hz) browse timer / 16ms (60 FPS) Now Playing timer */
     ui->timer = lv_timer_create(ipod_timer_cb, is_play ? 16 : 10, ui);
@@ -1867,6 +2132,23 @@ __attribute__((used)) void hook_page2_process(void *msg)
         uint16_t sub_id   = *(const uint16_t *)(m + 0x0C);
         uint16_t ev_flag  = *(const uint16_t *)(m + 0x0E);
         uint16_t ev_code  = *(const uint16_t *)(m + 0x14);
+        if (msg_type == 6u && page == 2u && type == 4u && ev_flag == 1u && ev_code == 4u &&
+            (sub_id & 0xFF00u) == BRIGHT_SUB) {
+            uint32_t v = sub_id & 0xFFu;
+            if (v >= 10u && v <= 100u) fw_set_brightness(v); /* sets the PWM and saves the config */
+            return;
+        }
+        if (msg_type == 6u && page == 2u && type == 4u && ev_flag == 1u && ev_code == 4u &&
+            (sub_id & 0xFF00u) == BACKLIGHT_SUB) {
+            uint32_t v = sub_id & 0xFFu;
+            if (v == 0u) {
+                fw_set_bl_auto(0u); /* Always On: drops the backlight timer */
+            } else if (v >= 10u && v <= 100u) {
+                fw_set_bl_time(v);
+                if (!fw_cfg_bl_auto()) fw_set_bl_auto(1u); /* re-registers the timer with the new delay */
+            }
+            return;
+        }
         if (msg_type == 6u && page == 2u && type == 4u && sub_id == CLEAR_BLK_SUB && ev_flag == 1u && ev_code == 4u) {
             next_ctx_t *c = get_next_ctx();
             if (c) blk_clear(c);

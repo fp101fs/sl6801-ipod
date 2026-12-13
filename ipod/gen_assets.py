@@ -66,7 +66,7 @@ def write_indexed8_header(img: Image.Image, path: str, sym: str, transparent_bg:
     print(f"Generated {path} ({w}x{h}, {len(buf)} bytes, transparent={transparent_bg})")
 
 
-def write_album_sheen_header(img: Image.Image, path: str, sym: str) -> None:
+def write_album_sheen_header(img: Image.Image, path: str, sym: str, bg=(255, 255, 255), emit_defines: bool = True) -> None:
     """Write 62x72 3D-tilted Album Art + Glossy Floor Reflection as LV_IMG_CF_INDEXED_8BIT
     with dual palette banks:
       - indices 0..127   : base colors (index 0 = pure white #FFFFFF background)
@@ -83,7 +83,7 @@ def write_album_sheen_header(img: Image.Image, path: str, sym: str) -> None:
     rgb_pixels = list(rgb.getdata())
     idx_pixels = list(pal_img.getdata())
 
-    pal_base = [(255, 255, 255)]
+    pal_base = [tuple(bg)]
     for i in range(127):
         pal_base.append((raw_pal[i * 3], raw_pal[i * 3 + 1], raw_pal[i * 3 + 2]))
 
@@ -94,7 +94,7 @@ def write_album_sheen_header(img: Image.Image, path: str, sym: str) -> None:
     # Bank 1: glossy specular highlight colors (128..255)
     for idx_i, (r, g, b) in enumerate(pal_base):
         if idx_i == 0:
-            buf += bytes((255, 255, 255, 0xFF))
+            buf += bytes((bg[2], bg[1], bg[0], 0xFF))
         else:
             sr = min(255, int(r + (255 - r) * 0.36))
             sg = min(255, int(g + (255 - g) * 0.36))
@@ -102,7 +102,7 @@ def write_album_sheen_header(img: Image.Image, path: str, sym: str) -> None:
             buf += bytes((sb, sg, sr, 0xFF))
 
     for (r, g, b), idx in zip(rgb_pixels, idx_pixels):
-        if r >= 253 and g >= 253 and b >= 253:
+        if abs(r - bg[0]) <= 2 and abs(g - bg[1]) <= 2 and abs(b - bg[2]) <= 2:
             buf.append(0)
         else:
             buf.append(idx + 1)
@@ -110,9 +110,10 @@ def write_album_sheen_header(img: Image.Image, path: str, sym: str) -> None:
     header_u32 = 10 | (w << 10) | (h << 21)
     with open(path, "w") as f:
         f.write("#pragma once\n#include <stdint.h>\n\n")
-        f.write(f"#define ALBUM_ART_W {w}\n")
-        f.write(f"#define ALBUM_ART_H {h}\n")
-        f.write(f"#define ALBUM_ART_BYTES {len(buf)}\n\n")
+        if emit_defines:
+            f.write(f"#define ALBUM_ART_W {w}\n")
+            f.write(f"#define ALBUM_ART_H {h}\n")
+            f.write(f"#define ALBUM_ART_BYTES {len(buf)}\n\n")
         f.write(f"static const uint8_t {sym}_map[{len(buf)}] = {{\n")
         for off in range(0, len(buf), 16):
             chunk = buf[off : off + 16]
@@ -180,7 +181,18 @@ def write_sprites_header(sprites: list[tuple[str, Image.Image, tuple[int, int, i
     print(f"Generated {path} ({len(sprites)} INDEXED_4BIT sprites, {total} bytes total)")
 
 
-def make_clickwheel() -> Image.Image:
+WHEEL_LIGHT = {
+    "shadow": (18, 20, 24), "rim": (248, 250, 252), "ring": (255, 255, 255),
+    "btn_rim": (200, 204, 210), "btn_top": 252, "btn_drop": 22, "lbl": (176, 182, 190),
+}
+# Dark mode: charcoal wheel with bright, high-contrast markings
+WHEEL_DARK = {
+    "shadow": (4, 5, 6), "rim": (72, 76, 84), "ring": (30, 32, 36),
+    "btn_rim": (78, 82, 90), "btn_top": 40, "btn_drop": 18, "lbl": (236, 240, 246),
+}
+
+
+def make_clickwheel(c=WHEEL_LIGHT) -> Image.Image:
     # Render at 4x (624x624) with transparent background outside wheel, then downsample to 156x156
     S = 4
     W, H = 156 * S, 156 * S
@@ -194,25 +206,25 @@ def make_clickwheel() -> Image.Image:
     r_in = 25 * S
     draw.ellipse(
         (cx - r_out - 2 * S, cy - r_out - 1 * S, cx + r_out + 2 * S, cy + r_out + 3 * S),
-        fill=(18, 20, 24, 255),
+        fill=(*c["shadow"], 255),
     )
 
-    # Pure crisp white Click Wheel ring
-    draw.ellipse((cx - r_out, cy - r_out, cx + r_out, cy + r_out), fill=(248, 250, 252, 255))
-    draw.ellipse((cx - r_out + S, cy - r_out + S, cx + r_out - S, cy + r_out - S), fill=(255, 255, 255, 255))
+    # Click Wheel ring (1px rim + face)
+    draw.ellipse((cx - r_out, cy - r_out, cx + r_out, cy + r_out), fill=(*c["rim"], 255))
+    draw.ellipse((cx - r_out + S, cy - r_out + S, cx + r_out - S, cy + r_out - S), fill=(*c["ring"], 255))
 
-    # Neutral silver-white center button (matches any body color)
-    draw.ellipse((cx - r_in - S, cy - r_in - S, cx + r_in + S, cy + r_in + S), fill=(200, 204, 210, 255))
+    # Neutral center button (matches any body color)
+    draw.ellipse((cx - r_in - S, cy - r_in - S, cx + r_in + S, cy + r_in + S), fill=(*c["btn_rim"], 255))
     for y in range(cy - r_in, cy + r_in + 1):
         for x in range(cx - r_in, cx + r_in + 1):
             dx, dy = x - cx, y - cy
             if dx * dx + dy * dy <= r_in * r_in:
                 t = (dy + r_in) / (2 * r_in)
-                v = int(252 - 22 * t)
+                v = int(c["btn_top"] - c["btn_drop"] * t)
                 px[x, y] = (v, v, min(255, v + 3), 255)
 
-    # Crisp iPod light-gray markings
-    lbl = (176, 182, 190, 255)
+    # Crisp iPod markings
+    lbl = (*c["lbl"], 255)
 
     try:
         font = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 12 * S)
@@ -240,7 +252,7 @@ def make_clickwheel() -> Image.Image:
     return img.resize((156, 156), Image.Resampling.LANCZOS)
 
 
-def make_album_art_3d() -> Image.Image:
+def make_album_art_3d(bg=(255, 255, 255)) -> Image.Image:
     """Render authentic Apple iPod Classic 3D-perspective-tilted Album Art + Glossy Floor Reflection (62x72)."""
     S = 4
     AW, AH = 58 * S, 58 * S
@@ -273,7 +285,7 @@ def make_album_art_3d() -> Image.Image:
 
     # 2. Project into 3D iPod Classic tilted perspective + glossy floor reflection on pure white
     W, H = 62 * S, 72 * S
-    out = Image.new("RGB", (W, H), (255, 255, 255))
+    out = Image.new("RGB", (W, H), tuple(bg))
     opx = out.load()
 
     x0, x1 = 2 * S, 58 * S
@@ -311,9 +323,9 @@ def make_album_art_3d() -> Image.Image:
                 sy = min(AH - 1, max(0, int((1.0 - frac * 0.28) * (AH - 1))))
                 r, g, b = apx[sx, sy]
                 alpha = 0.42 * ((1.0 - frac) ** 1.6)
-                rr = int(255 * (1.0 - alpha) + r * alpha)
-                gg = int(255 * (1.0 - alpha) + g * alpha)
-                bb = int(255 * (1.0 - alpha) + b * alpha)
+                rr = int(bg[0] * (1.0 - alpha) + r * alpha)
+                gg = int(bg[1] * (1.0 - alpha) + g * alpha)
+                bb = int(bg[2] * (1.0 - alpha) + b * alpha)
                 opx[x, y] = (rr, gg, bb)
 
     return out.resize((62, 72), Image.Resampling.LANCZOS)
@@ -352,22 +364,23 @@ def _heart_points(cx: float, cy: float, scale: float, steps: int = 96) -> list:
     return pts
 
 
-def make_heart_icon(filled: bool) -> Image.Image:
+def make_heart_icon(filled: bool, dark: bool = False) -> Image.Image:
     """14x13 Favorite heart for the Now Playing album-art corner (filled = favorite, outline = not)."""
     S = 4
     W, H = 14, 13
     img = Image.new("RGBA", (W * S, H * S), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     cx, cy = W * S / 2.0, H * S / 2.0
-    # White halo so the heart reads over any album art
-    d.polygon(_heart_points(cx, cy, 0.40 * S), fill=(255, 255, 255, 255))
+    # Halo (white on the light screen, black on the dark one) so the heart reads over any album art
+    halo = (0, 0, 0, 255) if dark else (255, 255, 255, 255)
+    d.polygon(_heart_points(cx, cy, 0.40 * S), fill=halo)
     if filled:
         d.polygon(_heart_points(cx, cy, 0.33 * S), fill=(178, 22, 52, 255))
         d.polygon(_heart_points(cx, cy, 0.27 * S), fill=(232, 52, 84, 255))
         d.ellipse((cx - 3.2 * S, cy - 3.6 * S, cx - 1.2 * S, cy - 1.8 * S), fill=(255, 168, 182, 255))
     else:
-        d.polygon(_heart_points(cx, cy, 0.33 * S), fill=(96, 104, 116, 255))
-        d.polygon(_heart_points(cx, cy, 0.22 * S), fill=(255, 255, 255, 255))
+        d.polygon(_heart_points(cx, cy, 0.33 * S), fill=(214, 220, 228, 255) if dark else (96, 104, 116, 255))
+        d.polygon(_heart_points(cx, cy, 0.22 * S), fill=halo)
     return img.resize((W, H), Image.Resampling.LANCZOS)
 
 
@@ -439,13 +452,21 @@ def write_click_pcm_header(mp3_path: str, out_path: str) -> None:
 
 if __name__ == "__main__":
     write_indexed8_header(make_clickwheel(), os.path.join(OUT_DIR, "clickwheel.h"), "img_clickwheel", transparent_bg=True)
+    write_indexed8_header(make_clickwheel(WHEEL_DARK), os.path.join(OUT_DIR, "clickwheel_dark.h"), "img_clickwheel_dark", transparent_bg=True)
     write_album_sheen_header(make_album_art_3d(), os.path.join(OUT_DIR, "album_default.h"), "img_album_default")
+    write_album_sheen_header(make_album_art_3d((0, 0, 0)), os.path.join(OUT_DIR, "album_dark.h"), "img_album_dark",
+                             bg=(0, 0, 0), emit_defines=False)
     write_sprites_header(
         [
             ("img_ico_play", make_play_icon(), (220, 224, 232)),
             ("img_ico_pause", make_pause_icon(), (220, 224, 232)),
             ("img_heart_on", make_heart_icon(True), (255, 255, 255)),
             ("img_heart_off", make_heart_icon(False), (255, 255, 255)),
+            # Dark mode variants (matted on the dark header / black screen)
+            ("img_ico_play_dk", make_play_icon(), (32, 35, 40)),
+            ("img_ico_pause_dk", make_pause_icon(), (32, 35, 40)),
+            ("img_heart_on_dk", make_heart_icon(True, dark=True), (0, 0, 0)),
+            ("img_heart_off_dk", make_heart_icon(False, dark=True), (0, 0, 0)),
             ("img_glow_top", make_wheel_glow("top"), (255, 255, 255)),
             ("img_glow_bot", make_wheel_glow("bot"), (255, 255, 255)),
             ("img_glow_left", make_wheel_glow("left"), (255, 255, 255)),
