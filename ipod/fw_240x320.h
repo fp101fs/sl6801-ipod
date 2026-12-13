@@ -347,4 +347,15 @@ typedef struct {
 #define fw_music_play()   (*(stock_music_play_t **)(FW_VIEW_CTX + 0x98))
 #define fw_music_artist() (*(stock_music_list_t **)(FW_VIEW_CTX + 0xA0))
 #define fw_music_album()  (*(stock_music_list_t **)(FW_VIEW_CTX + 0xA4))
+
+/* CPU0 Music Manager & Presenter (verified from yp3_2.0.43 disassembly) */
+#define FW_MUSIC_MGR           ((uint8_t *)0x0081BE18u)
+#define stock_page2_process    FW_FN(0x00D5A608, void, (void *msg))
+#define fw_music_set_list_type FW_FN(0x00D55DCC, void, (uint32_t type))
+#define fw_music_get_total     FW_FN(0x00D55CFC, uint32_t, (void))
+#define fw_music_set_play_time FW_FN(0x00D55DB4, void, (uint32_t t))
+#define fw_music_set_cur_idx   FW_FN(0x00D55DA8, void, (uint32_t idx))
+#define fw_music_cmd           FW_FN(0x00D55788, void, (uint32_t cmd))
+#define fw_music_sync_play     FW_FN(0x00D5660C, void, (void))
+#define fw_page_switch         FW_FN(0x00D673AC, void, (uint32_t cur_page, uint32_t type, uint32_t sub_id, uint32_t target_page))
 #endif /* FW_240X320_WASM_SHIM */

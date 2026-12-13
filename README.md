@@ -149,3 +149,11 @@ Uses `ziglang` to compile Cortex-M4F Thumb-2 code into `firmware/sl6801_ipod.bin
 - Unplug USB C cable
 - Hold down the power button for 10 seconds (the screen will NOT turn on at this time - this is to take SL6801 out of bootloader mode) and release it fully.
 - Then hold down the power button AGAIN for 3 seconds (SL6801 should power up almost instantly when you do this.. you can release power button when you see the welcome/splash screen.)
+
+---
+
+## Recent Changes (`Shuffle Songs`)
+
+- **Shuffle Songs Menu Item**: Added `Shuffle Songs` as the first item in the iPod Music menu (`page 2`), with 7-item scrolling so all 6 stock items remain accessible.
+- **Instant iPod-UI Shuffle Playback**: Hooked `page2_process` (`BL` at `0x00D688CE` -> `hook_page2_process`) to intercept custom `sub_id = 6`, load All Songs, enable Shuffle play mode (`loop_mode = 1`), pick a random track via `rom_tick_count()`, start playback immediately from `0:00`, and open `page 4` (iPod Now Playing UI). Updated `FIRM` CRC16: `0x6B39`.
+- **Note**: This code change reverted the homescreen to the stock homescreen.

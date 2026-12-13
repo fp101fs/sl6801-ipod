@@ -245,6 +245,7 @@ typedef struct {
     lv_obj_t *row_lbl[ROW_COUNT];
     lv_obj_t *row_chev[ROW_COUNT];
     int8_t sel_idx;
+    int8_t menu_top;        /* page 2 vertical scroll offset (0..1 for 7 items in 6 rows) */
     int8_t vis_idx;         /* row currently covered >=60% by sel_pill (-1 while transitioning) */
     int8_t marquee_idx;     /* row currently running horizontal marquee (-1 while gliding) */
     float pill_y;           /* current animated Y coordinate */
@@ -452,7 +453,9 @@ static void update_list_colors(ipod_ui_t *ui, bool snap_pill)
         ui->last_pill_y = ity;
         lv_obj_set_y(ui->sel_pill, ity);
         if (ui->scroll_thumb) {
-            int16_t sy = (int16_t)((ui->sel_idx * (SCROLL_H - THUMB_H - 2)) / (ROW_COUNT - 1));
+            int max_idx = (ui->page_id == 2) ? ROW_COUNT : (ROW_COUNT - 1);
+            int cur_idx = (ui->page_id == 2) ? (ui->menu_top + ui->sel_idx) : ui->sel_idx;
+            int16_t sy = (int16_t)((cur_idx * (SCROLL_H - THUMB_H - 2)) / max_idx);
             ui->last_thumb_y = sy;
             lv_obj_set_y(ui->scroll_thumb, sy);
         }
@@ -470,43 +473,67 @@ static void update_list_colors(ipod_ui_t *ui, bool snap_pill)
 }
 
 static void click_trigger(void);
+static void sync_list_labels(ipod_ui_t *ui);
 
 static void list_step(ipod_ui_t *ui, int dir, bool fast)
 {
     int n = count_valid_rows(ui->page_id);
+    int menu_total = (ui->page_id == 2) ? (n + 1) : ROW_COUNT;
     if (ui->page_id != 2) n = ROW_COUNT;
     int next = ui->sel_idx + dir;
     uint32_t now = lv_tick_get();
     uint32_t cooldown = fast ? 130u : 200u;
     bool flipped = false;
 
-    if (next >= n) {
-        if (ui->page_id != 2) {
+    if (next >= ROW_COUNT || (ui->page_id == 2 && (ui->menu_top + next) >= menu_total)) {
+        if (ui->page_id == 2) {
+            if (ui->menu_top + ROW_COUNT < menu_total) {
+                ui->menu_top++;
+                ui->sel_idx = (int8_t)(ROW_COUNT - 1);
+                sync_list_labels(ui);
+                flipped = true;
+            } else {
+                return;
+            }
+        } else {
             if (now - ui->page_flip_ms < cooldown) return;
             ui->page_flip_ms = now;
             view_send_msg(ui->page_id, 6, 0, 0x16); /* Next page */
             ui->sel_idx = 0;
             flipped = true;
-        } else {
-            ui->sel_idx = (int8_t)(n - 1);
-            return;
         }
     } else if (next < 0) {
-        if (ui->page_id != 2) {
+        if (ui->page_id == 2) {
+            if (ui->menu_top > 0) {
+                ui->menu_top--;
+                ui->sel_idx = 0;
+                sync_list_labels(ui);
+                flipped = true;
+            } else {
+                return;
+            }
+        } else {
             if (now - ui->page_flip_ms < cooldown) return;
             ui->page_flip_ms = now;
             view_send_msg(ui->page_id, 6, 0, 0x17); /* Prev page */
             ui->sel_idx = (int8_t)(ROW_COUNT - 1);
             flipped = true;
-        } else {
-            ui->sel_idx = 0;
-            return;
         }
     } else {
         ui->sel_idx = (int8_t)next;
     }
     click_trigger();
     update_list_colors(ui, flipped);
+}
+
+static uint32_t list_sel_sub_id(const ipod_ui_t *ui, int8_t row_idx)
+{
+    if (ui->page_id == 2) {
+        int virt = (int)ui->menu_top + (int)row_idx;
+        if (virt == 0) return 6u; /* Custom sub_id 6: Shuffle Songs */
+        return (uint32_t)(virt - 1);
+    }
+    return (uint32_t)row_idx;
 }
 
 /* Signal ClickTask to close /dev/audio0 and defer view_send_msg until it is 100% closed */
@@ -672,7 +699,7 @@ static void wheel_event_cb(lv_event_t *e)
             if (ui->is_play) {
                 view_send_msg(4, 1, 0, 0x14); /* Music Settings */
             } else {
-                send_msg_after_click_close(ui, ui->page_id, 4, (uint32_t)ui->sel_idx, 4); /* Select item */
+                send_msg_after_click_close(ui, ui->page_id, 4, list_sel_sub_id(ui, ui->sel_idx), 4); /* Select item */
             }
         } else if (!ui->wheel_scrolled) {
             float tdx = (float)(ui->down_x - WHEEL_CX);
@@ -687,7 +714,7 @@ static void wheel_event_cb(lv_event_t *e)
                         send_msg_after_click_close(ui, 4, 5, 1, 4); /* Now Playing: Play / Pause */
                     } else {
                         /* Browse lists (Songs/Artists/Albums/Menu): play or enter selected item */
-                        send_msg_after_click_close(ui, ui->page_id, 4, (uint32_t)ui->sel_idx, 4);
+                        send_msg_after_click_close(ui, ui->page_id, 4, list_sel_sub_id(ui, ui->sel_idx), 4);
                     }
                 }
             } else {
@@ -712,7 +739,7 @@ static void row_tap_cb(lv_event_t *e)
         if (t == ui->row_lbl[i]) {
             ui->sel_idx = (int8_t)i;
             update_list_colors(ui, false);
-            send_msg_after_click_close(ui, ui->page_id, 4, (uint32_t)i, 4);
+            send_msg_after_click_close(ui, ui->page_id, 4, list_sel_sub_id(ui, (int8_t)i), 4);
             break;
         }
     }
@@ -882,8 +909,9 @@ static void ipod_timer_cb(lv_timer_t *t)
             apply_row_colors(ui, vis);
 
             if (ui->scroll_thumb) {
-                float max_pill = (float)((ROW_COUNT - 1) * ROW_H);
-                float frac = (ui->pill_y - 2.0f) / (max_pill > 1.0f ? max_pill : 1.0f);
+                float max_pill = (float)(((ui->page_id == 2) ? ROW_COUNT : (ROW_COUNT - 1)) * ROW_H);
+                float cur_pill = (ui->pill_y - 2.0f) + (float)((ui->page_id == 2) ? (ui->menu_top * ROW_H) : 0);
+                float frac = cur_pill / (max_pill > 1.0f ? max_pill : 1.0f);
                 if (frac < 0.0f) frac = 0.0f;
                 if (frac > 1.0f) frac = 1.0f;
                 int16_t sy = (int16_t)(frac * (float)(SCROLL_H - THUMB_H - 2) + 0.5f);
@@ -897,27 +925,38 @@ static void ipod_timer_cb(lv_timer_t *t)
         /* Sync 6 list row labels cleanly from hidden stock page when not mid-glide */
         ui->frame_div++;
         if (!ui->pill_moving && (ui->frame_div & 3u) == 1u) {
-            for (int i = 0; i < ROW_COUNT; i++) {
-                const char *txt = lv_label_get_text_fast(get_stock_row_label(ui->page_id, i));
-                if (rom_strcmp(txt, ui->last_row[i]) != 0) {
-                    char clean[64];
-                    size_t j = 0;
-                    for (size_t k = 0; txt[k] && j + 1 < sizeof(clean); k++) {
-                        char c = txt[k];
-                        if (c == '\r' || c == '\n') c = ' ';
-                        clean[j++] = c;
-                    }
-                    clean[j] = '\0';
-                    lv_label_set_text(ui->row_lbl[i], clean);
-                    bool has_txt = (clean[0] != '\0' && !(clean[0] == ' ' && clean[1] == '\0'));
-                    if (has_txt) lv_obj_clear_flag(ui->row_chev[i], LV_OBJ_FLAG_HIDDEN);
-                    else         lv_obj_add_flag(ui->row_chev[i], LV_OBJ_FLAG_HIDDEN);
-                    size_t n = rom_strlen(txt);
-                    if (n >= sizeof(ui->last_row[i])) n = sizeof(ui->last_row[i]) - 1;
-                    rom_memcpy(ui->last_row[i], txt, n);
-                    ui->last_row[i][n] = '\0';
-                }
+            sync_list_labels(ui);
+        }
+    }
+}
+
+static void sync_list_labels(ipod_ui_t *ui)
+{
+    for (int i = 0; i < ROW_COUNT; i++) {
+        const char *txt;
+        if (ui->page_id == 2) {
+            int virt = (int)ui->menu_top + i;
+            txt = (virt == 0) ? "Shuffle Songs" : lv_label_get_text_fast(get_stock_row_label(2, virt - 1));
+        } else {
+            txt = lv_label_get_text_fast(get_stock_row_label(ui->page_id, i));
+        }
+        if (rom_strcmp(txt, ui->last_row[i]) != 0) {
+            char clean[64];
+            size_t j = 0;
+            for (size_t k = 0; txt[k] && j + 1 < sizeof(clean); k++) {
+                char c = txt[k];
+                if (c == '\r' || c == '\n') c = ' ';
+                clean[j++] = c;
             }
+            clean[j] = '\0';
+            lv_label_set_text(ui->row_lbl[i], clean);
+            bool has_txt = (clean[0] != '\0' && !(clean[0] == ' ' && clean[1] == '\0'));
+            if (has_txt) lv_obj_clear_flag(ui->row_chev[i], LV_OBJ_FLAG_HIDDEN);
+            else         lv_obj_add_flag(ui->row_chev[i], LV_OBJ_FLAG_HIDDEN);
+            size_t n = rom_strlen(txt);
+            if (n >= sizeof(ui->last_row[i])) n = sizeof(ui->last_row[i]) - 1;
+            rom_memcpy(ui->last_row[i], txt, n);
+            ui->last_row[i][n] = '\0';
         }
     }
 }
@@ -1137,6 +1176,7 @@ static void build_ipod_shell(lv_obj_t *stock_container, uint8_t page_id, const c
             lv_obj_set_pos(ch, SCROLL_X - 13, (lv_coord_t)(i * ROW_H + 3));
             ui->row_chev[i] = ch;
         }
+        sync_list_labels(ui);
         update_list_colors(ui, true);
     }
 
@@ -1209,6 +1249,55 @@ __attribute__((used)) int hook_music_album_create(void)
     }
     return ret;
 }
+
+#ifndef FW_240X320_WASM_SHIM
+/* CPU0 Music Menu presenter hook: intercepts custom sub_id 6 ("Shuffle Songs"),
+ * enables Shuffle loop mode (1), picks a random track from All Songs, starts
+ * playback immediately, and opens Page 4 (Now Playing -> iPod UI). */
+__attribute__((used)) void hook_page2_process(void *msg)
+{
+    if (msg) {
+        const uint8_t *m = (const uint8_t *)msg;
+        uint8_t  msg_type = m[0x02];
+        uint16_t page     = *(const uint16_t *)(m + 0x08);
+        uint16_t type     = *(const uint16_t *)(m + 0x0A);
+        uint16_t sub_id   = *(const uint16_t *)(m + 0x0C);
+        uint16_t ev_flag  = *(const uint16_t *)(m + 0x0E);
+        uint16_t ev_code  = *(const uint16_t *)(m + 0x14);
+        if (msg_type == 6u && page == 2u && type == 4u && sub_id == 6u && ev_flag == 1u && ev_code == 4u) {
+            fw_music_set_list_type(0u); /* 0 = All Songs, updates total_songs */
+            uint32_t total = fw_music_get_total();
+            if (total == 0u) return;
+
+            /* Enable Shuffle play mode (loop_mode = 1, preserving upper flag bits) */
+            FW_MUSIC_MGR[1] = (uint8_t)((FW_MUSIC_MGR[1] & 0xC0u) | 1u);
+
+            /* Pick a random track index using hardware tick counter + xorshift32 */
+            uint32_t t = rom_tick_count();
+            uint32_t cur = *(const uint32_t *)(FW_MUSIC_MGR + 0x20);
+            uint32_t s = t ^ (cur * 2654435761u) ^ 0x9E3779B9u;
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            uint32_t idx = s % total;
+            if (total > 1u && idx == cur) {
+                idx = (idx + 1u) % total;
+            }
+
+            /* Reset resume position, select random track, start playing, open Page 4 (iPod Now Playing) */
+            *(uint32_t *)(FW_MUSIC_MGR + 0x2C) = idx;
+            *(uint32_t *)(FW_MUSIC_MGR + 0x08) = 0u;
+            fw_music_set_play_time(0u);
+            fw_music_set_cur_idx(idx);
+            fw_music_cmd(0u);
+            fw_music_sync_play();
+            fw_page_switch(page, type, 1u, 4u);
+            return;
+        }
+    }
+    stock_page2_process(msg);
+}
+#endif
 
 /* ---------------------------------------------------------------- CPU0 Click Wheel Sound Task */
 static bool dev_is_busy(const char *name)

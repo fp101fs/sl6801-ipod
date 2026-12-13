@@ -34,6 +34,7 @@ HOOKS = [
     ("hook_music_album_create",  0x00D7D58C, 0x00D8A188),
     ("hook_cpu0_start",          0x00D4E866, 0x00D9DD10),
     ("hook_lv_timer_handler",    0x00D4ECD4, 0x00DB0408),
+    ("hook_page2_process",       0x00D688CE, 0x00D5A608),
 ]
 
 LITERAL_HOOKS = [
