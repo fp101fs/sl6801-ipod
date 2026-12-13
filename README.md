@@ -1,4 +1,4 @@
-# iPod SL (`v2.2`) for SL6801 MP3 Player
+# iPod SL (`v2.3`) for SL6801 MP3 Player
 
 Custom **60 FPS iPod *SL*** firmware for the *Smartlink SL6801* player.
 
@@ -34,9 +34,13 @@ For quick install, go here: [iPod SL Quick Setup](https://fp101fs.github.io/sl68
 ## What It Does
 
 - **60 FPS UI**: <mark>Replaces all 5 music screens</mark> with an iPod shell.
-- **Click Wheel**: Smooth polar touch scrolling with press glows and click audio.
+- **Click Wheel**: Smooth polar touch scrolling with press glows and soft click audio (muted while Bluetooth earbuds are connected).
 - **Fluid Animations**: Smooth `180 ms` slide transitions and `115 ms` highlight glides.
+- **iPod Menu**: Root `iPod` menu with **Music**, **Settings**, and **Shuffle Songs**.
 - **Now Playing**: 3D-tilted album art, glass sheen, and glossy Aqua progress bar.
+- **Favorites Heart**: Tap the album art to add/remove the track from stock Favorites.
+- **Up Next**: `Next: <title>` line under the title, accurate in repeat, repeat-one, and shuffle.
+- **Body Colors**: Seven shell colors (Settings → Body Color), each with a matching accent.
 - **Apple Boot Logo**: Replaces the stock splash with a centered `55×68` logo.
 - **Better Touch**: Lowers `CST726` touch threshold for lighter finger taps.
 - **Stable FLAC Playback**: Clean audio-device handoff prevents FLAC playback crashes.
@@ -62,7 +66,7 @@ tl;dr - For quick install, go here: [iPod SL Quick Setup](https://fp101fs.github
 
 ### 2. Flash or Restore
 ```bash
-# Flash full Blue iPod Classic firmware (recommended)
+# Flash full iPod Classic firmware (recommended)
 sudo ./scripts/flash_ipod.sh
 
 # Flash touch sensitivity patch only
@@ -110,7 +114,7 @@ Uses `ziglang` to compile Cortex-M4F Thumb-2 code into `firmware/sl6801_ipod.bin
 - `0x018A8E` (`0x0209E2`, 130 KB): Free flash cave for custom code (`0x00C19000`).
 - `0x028000`: Custom `55×68` Apple boot splash (`4.7 KB`).
 - `0x1F9000` / `0x1FC000`: `TONE` audio and `PSMP` NV settings.
-- **Checksum**: CRC-16/CCITT-FALSE (`poly=0x1021`, `init=0xFFFF`). `v2.2` `FIRM` CRC16 is `0x84A3`.
+- **Checksum**: CRC-16/CCITT-FALSE (`poly=0x1021`, `init=0xFFFF`). `v2.3` `FIRM` CRC16 is `0xA047`.
 
 ### Key Patches & Symbols
 - **Touch Open (`0x1BD560`)**: Writes `CST726` I2C `0x38` reg `0x80 = 0x10`.
@@ -118,15 +122,17 @@ Uses `ziglang` to compile Cortex-M4F Thumb-2 code into `firmware/sl6801_ipod.bin
 - **Scroll Limit (`0x1ADC94`)**: Raises LVGL `scroll_limit` from `10` px to `20` px.
 - **Click Audio Hook**: Hooks `fw_watchdog_setup` (`0x00D4E866`) to launch CPU0 `ClickTask`.
 - **FLAC Fix**: Lock-free `CLICK_STOP_MAGIC` to `CLICK_IDLE_MAGIC` closes `/dev/audio0` cleanly.
+- **Now Playing Presenter Hook**: `BL` at `0x00D688DA` (`0x00D6073C` -> `hook_page4_process`) answers the custom `Next:` query (`type 5`, `sub 0x40`) on CPU0.
+- **Shuffle Plan Hook**: Forward-skip shuffle picks (`BL` to `0x00D98014` at `0x00D9920A`, `0x00D99A70`, `0x00D9A73E`, `0x00D9ADDA`) -> `hook_shuffle_next`, so the planned `Next:` track is the one that plays.
 - **Heap Guards**: `ClickTask` stack trimmed (`0x280` words). `lv_mem_monitor` (`0x00DAF480`) guards CPU1 heap.
 
 ### Key Files
-- `ipod/ipod_ui.c`: 60 FPS Blue iPod UI, polar wheel, and `ClickTask`.
+- `ipod/ipod_ui.c`: 60 FPS iPod UI (selectable body color), polar wheel, and `ClickTask`.
 - `ipod/fw_240x320.h`: Verified LVGL 8.3, ROM math, and OS symbol addresses.
 - `ipod/ipod.ld`: Linker script targeting `0x00C19000` (128 KB cave).
 - `ipod/gen_assets.py`: Generates Click Wheel, 3D album art, sprites, and PCM audio.
 - `ipod/build_ipod.py`: End-to-end Zig build, binary patch, and CRC16 script.
-- `firmware/`: Stock backup, touch-only build, and `sl6801_ipod.bin` (`v2.2`).
+- `firmware/`: Stock backup, touch-only build, and `sl6801_ipod.bin` (`v2.3`).
 - `scripts/`: `flash_ipod.sh`, `flash_sensitive.sh`, `flash_restore.sh`, `patch_sensitivity.py`.
 - `smartlink_flash/`: macOS-built `smtlink_dump` USB bootloader utility.
 
@@ -152,7 +158,20 @@ Uses `ziglang` to compile Cortex-M4F Thumb-2 code into `firmware/sl6801_ipod.bin
 
 ---
 
-## Recent Changes (`Shuffle Songs`)
+## Recent Changes (`v2.3`)
+
+- **Root iPod Menu**: Page 2 now opens on an `iPod` menu (**Music**, **Settings**, **Shuffle Songs**). **Music** is the stock list (All songs, Last played, Artists, Albums, Favorites, Music folder); **Settings** holds Body Color. MENU/Back moves Music/Settings -> iPod -> exit with the same `180 ms` slide. The current sub-menu is kept in the prefs word at `0x00800024` (`0xB0D70000 | view << 8 | color`).
+- **Favorites Heart**: Tapping the skewed album-art cover sends the stock Now Playing favorite toggle (`view_send_msg(4, 5, 6, 4)` -> `0x00D55ECC`), which sets the track's "like" flag in the SD media DB (`0:\DBROOT`). A heart on the cover's bottom-right corner shows filled/outline from the music manager flag (`0x0081BE18 + 0x14`), refreshed per track by `0x00D55BFC`.
+- **Next Track Line**: `Next: <title>` in a per-theme accent color under the scrolling title. CPU0 mirrors the player's forward-skip rule (repeat all -> next in order, repeat one -> same track, shuffle -> pre-planned pick) and reads the name with `0x00D559B4`. Shared via a CPU0-allocated struct at reserved slot `0x00800028`. Hidden when there is no next track.
+- **Quieter Click**: Click PCM peak lowered to 70% (`7750` -> `5425`).
+- **Bluetooth Click Mute**: Earbud audio comes from the player's own A2DP/SBC output, not `/dev/audio0`, so the click can't be routed there; `ClickTask` stays silent while the A2DP source stream handle (`0x0081BDBC`) is open.
+
+## Earlier Changes (`Body Color`)
+
+- **Body Color Menu Item**: Added `Body Color: <name>` to the iPod menu (now under **Settings**). Selecting it cycles the shell color live: Black (default), Silver, Blue, Green, Pink, Red, Gold. The choice is held in reserved RAM slot `0x00800024` (survives page changes, resets to Black on reboot).
+- **Neutral Click Wheel**: The wheel's center button and outer shadow are now neutral silver/charcoal so they suit every body color.
+
+## Earlier Changes (`Shuffle Songs`)
 
 - **Shuffle Songs Menu Item**: Added `Shuffle Songs` as the first item in the iPod Music menu (`page 2`), with 7-item scrolling so all 6 stock items remain accessible.
 - **Instant iPod-UI Shuffle Playback**: Hooked `page2_process` (`BL` at `0x00D688CE` -> `hook_page2_process`) to intercept custom `sub_id = 6`, load All Songs, enable Shuffle play mode (`loop_mode = 1`), pick a random track via `rom_tick_count()`, start playback immediately from `0:00`, and open `page 4` (iPod Now Playing UI). Updated `FIRM` CRC16: `0x6B39`.

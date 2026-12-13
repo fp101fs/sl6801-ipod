@@ -288,10 +288,18 @@ typedef struct {
 /* Reserved Cortex-M vector slots in RAM used as lock-free CPU1 <-> CPU0 shared slots */
 #define CLICK_SEQ    (*(volatile uint32_t *)0x0080001Cu)
 #define SHOT_CTX_RAW (*(volatile uint32_t *)0x00800020u)
+#define BODY_COLOR_RAW (*(volatile uint32_t *)0x00800024u) /* iPod UI prefs: 0xB0D70000 | menu_view << 8 | body color idx */
+#define NEXT_CTX_RAW   (*(volatile uint32_t *)0x00800028u) /* CPU0-allocated next-track info (ipod_ui.c next_ctx_t) */
 
 /* ---------------------------------------------------------------- Vendor UI & Music Pages */
 #define FW_VIEW_CTX  (*(uint8_t **)0x0081D008u)
 #define FW_FONT_UI   ((const lv_font_t *)0x00819D70u)
+
+/* Battery: PMU percent getter (logged as "-pmu vol percent : %d"; returns byte 0x8280E9) and the
+ * stock battery widget (outline + lv_bar) that view_set_icon_bat keeps on lv_layer_sys */
+#define fw_bat_percent   FW_FN(0x00D9CE94, uint8_t, (void))
+#define fw_stock_bat_obj() (FW_VIEW_CTX ? *(lv_obj_t **)(FW_VIEW_CTX + 0x08) : (lv_obj_t *)0)
+#define lv_obj_is_hidden(obj) ((*(const uint32_t *)((const uint8_t *)(obj) + 0x1C) & LV_OBJ_FLAG_HIDDEN) != 0u)
 
 /* Presenter message sender (CPU1 -> CPU0) */
 #define view_send_msg FW_FN(0x00D7CE28, void, (uint32_t page_id, uint32_t type, uint32_t sub_id, uint32_t ev))
@@ -358,4 +366,37 @@ typedef struct {
 #define fw_music_cmd           FW_FN(0x00D55788, void, (uint32_t cmd))
 #define fw_music_sync_play     FW_FN(0x00D5660C, void, (void))
 #define fw_page_switch         FW_FN(0x00D673AC, void, (uint32_t cur_page, uint32_t type, uint32_t sub_id, uint32_t target_page))
+#define fw_music_loop_mode()   ((uint32_t)(FW_MUSIC_MGR[1] & 0x3Fu)) /* 0 = repeat all, 1 = shuffle, 2 = repeat one */
+
+/* Favorites ("like" flag in 0:\DBROOT media DB). Now Playing presenter msg (4, type 5, sub 6, ev 4)
+ * runs 0xD55ECC: sets/clears the current track's like flag, rewrites db_content.db, flips MGR+0x14.
+ * MGR+0x14 is reloaded from the DB on every track change by 0xD55BFC. */
+#define FW_NP_SUB_FAVORITE     6u
+#define fw_music_is_fav()      (FW_MUSIC_MGR[0x14] != 0u)
+#define fw_music_fav_refresh   FW_FN(0x00D55BFC, void, (void))
+
+/* Track display name by list index (same call the stock Now Playing title uses; buf >= 255 bytes,
+ * mode must be nonzero, returns 1 on success). CPU0 presenter task only (reads the SD media DB). */
+#define fw_music_get_name      FW_FN(0x00D559B4, int, (uint32_t list_type, uint32_t idx, char *buf, uint32_t mode))
+
+/* Now Playing (page 4) presenter, hooked at its BL in the presenter dispatch (0xD688DA) */
+#define stock_page4_process    FW_FN(0x00D6073C, void, (void *msg))
+
+/* Player task state: +0x10 list type (u8), +0x14 list total (u32), +0x18 current index (u32).
+ * Forward skips (next key / end of track) use: repeat all -> (cur+1) % total, repeat one -> cur,
+ * shuffle -> 0xD98014(cur, total) (time-seeded LCG, called from 0xD9920A/0xD99A70/0xD9A73E/0xD9ADDA). */
+#define FW_PLAYER              ((volatile uint8_t *)0x0081D15Cu)
+#define stock_shuffle_pick     FW_FN(0x00D98014, uint32_t, (uint32_t cur, uint32_t total))
+
+/* Bluetooth: A2DP source stream handle (set on "a2dp src open", cleared on close). Music reaches
+ * the earbuds through the player's own A2DP/SBC output; raw /dev/audio0 only drives the speaker. */
+#define fw_a2dp_src_open()     (*(volatile const uint16_t *)0x0081BDBCu != 0u)
+
+/* lv_obj_t.coords (absolute screen area) lives at +0x14 in this LVGL 8.3 build (flags at +0x1C) */
+static inline void lv_obj_get_origin(lv_obj_t *obj, int16_t *x, int16_t *y)
+{
+    const lv_area_t *a = (const lv_area_t *)((const uint8_t *)obj + 0x14);
+    *x = a->x1;
+    *y = a->y1;
+}
 #endif /* FW_240X320_WASM_SHIM */

@@ -121,9 +121,38 @@ extern volatile uint32_t g_web_click_seq;
 extern volatile uint32_t g_web_shot_ctx;
 #define CLICK_SEQ    g_web_click_seq
 #define SHOT_CTX_RAW g_web_shot_ctx
+extern volatile uint32_t g_web_body_color;
+#define BODY_COLOR_RAW g_web_body_color
+extern volatile uint32_t g_web_next_ctx;
+#define NEXT_CTX_RAW g_web_next_ctx
+
+/* Favorites / next track / Bluetooth stubs (main.c keeps a per-track demo favorite flag) */
+#define FW_NP_SUB_FAVORITE 6u
+extern bool web_fw_music_is_fav(void);
+#define fw_music_is_fav()        web_fw_music_is_fav()
+#define fw_music_loop_mode()     (0u)
+#define fw_a2dp_src_open()       (false)
+static inline void fw_music_fav_refresh(void) {}
+static inline int  fw_music_get_name(uint32_t t, uint32_t i, char *b, uint32_t m) { (void)t; (void)i; (void)m; if (b) b[0] = '\0'; return 0; }
+static inline void stock_page4_process(void *msg) { (void)msg; }
+static inline uint32_t stock_shuffle_pick(uint32_t cur, uint32_t total) { return total > 1u ? (cur + 1u) % total : 0u; }
+static volatile uint8_t web_fw_player_stub[0x20] __attribute__((unused));
+#define FW_PLAYER (web_fw_player_stub)
+static inline void lv_obj_get_origin(lv_obj_t *obj, int16_t *x, int16_t *y)
+{
+    lv_area_t a;
+    lv_obj_get_coords(obj, &a);
+    *x = a.x1;
+    *y = a.y1;
+}
 
 /* ---------------------------------------------------------------- Font & Mock Stock Pages */
 #define FW_FONT_UI (&lv_font_montserrat_12)
+
+/* Battery: demo percent, no stock battery widget in the web build */
+static inline uint8_t fw_bat_percent(void) { return 76u; }
+#define fw_stock_bat_obj() ((lv_obj_t *)NULL)
+#define lv_obj_is_hidden(obj) lv_obj_has_flag((obj), LV_OBJ_FLAG_HIDDEN)
 
 typedef struct {
     lv_obj_t *btn[6];

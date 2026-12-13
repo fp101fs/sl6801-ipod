@@ -8,8 +8,8 @@
  *   2. Direct RAM pixel buffers driven by a 16ms (60 FPS) lv_timer + Cortex-M4F FPU + rom_sinf
  *      (3D-tilted Album Art + Glossy Floor Reflection + Animated Specular Sheen,
  *       and Glossy Aqua Progress Bar with sub-pixel interpolation & shimmer)
- *   3. Compact LV_IMG_CF_INDEXED_4BIT baked sprite sheet icons (Play, Pause, Battery,
- *      and 5 Click Wheel quadrant tactile press glows)
+ *   3. Compact LV_IMG_CF_INDEXED_4BIT baked sprite sheet icons (Play, Pause,
+ *      and 5 Click Wheel quadrant tactile press glows), plus a live battery % header icon
  *
  * Rules: runs on CPU1 (LVGL UI thread); zero writable globals; all state in lv_mem_alloc.
  */
@@ -59,6 +59,29 @@
 #define STEP_MIN_MS      22u
 #define CLICK_STOP_MAGIC 0xFFFFFFFFu
 #define CLICK_IDLE_MAGIC 0xFFFFFFFEu
+
+/* ---------------------------------------------------------------- Next-track info (CPU0 <-> CPU1)
+ * CPU1 (Now Playing) sends view_send_msg(4, 5, NEXT_INFO_SUB, 4); the hooked page-4 presenter on CPU0
+ * fills this struct (reading the SD media DB in the presenter task that owns it) and bumps seq.
+ * In shuffle mode CPU0 also plans the next index; hook_shuffle_next makes the player use it. */
+#define NEXT_INFO_SUB 0x40u
+#define NEXT_TITLE_MAX 256u
+typedef struct {
+    volatile uint32_t seq;        /* bumped after every fill */
+    volatile uint32_t has_next;   /* 0 = hide the "Next:" line */
+    volatile uint32_t plan_valid; /* shuffle plan below is valid */
+    volatile uint32_t plan_cur;
+    volatile uint32_t plan_total;
+    volatile uint32_t plan_next;
+    uint32_t rng;
+    char title[NEXT_TITLE_MAX + 4];
+} next_ctx_t;
+
+static inline next_ctx_t *get_next_ctx(void)
+{
+    uint32_t raw = NEXT_CTX_RAW;
+    return fw_is_ram((void *)(uintptr_t)raw) ? (next_ctx_t *)(uintptr_t)raw : NULL;
+}
 
 /* ---------------------------------------------------------------- Fast FPU atan2f */
 static float fast_atan2f(float y, float x)
@@ -167,6 +190,67 @@ static void style_clean_box(lv_obj_t *o)
     lv_obj_set_style_bg_opa(o, 255, 0);
 }
 
+/* ---------------------------------------------------------------- Body Color themes */
+typedef struct {
+    const char *label; /* Settings menu row text */
+    uint8_t r1, g1, b1; /* top of vertical gradient */
+    uint8_t r2, g2, b2; /* bottom of vertical gradient */
+    uint8_t ra, ga, ba; /* accent text color on the white LCD (>= 5.7:1 contrast after RGB565) */
+} body_theme_t;
+
+static const body_theme_t BODY_THEMES[] = {
+    {"Body Color: Black",  0x3A, 0x3C, 0x42, 0x0C, 0x0D, 0x10, 0x2E, 0x4E, 0x7E},
+    {"Body Color: Silver", 0xE4, 0xE7, 0xEC, 0xA6, 0xAC, 0xB6, 0x4E, 0x5C, 0x70},
+    {"Body Color: Blue",   0x4A, 0x92, 0xD4, 0x28, 0x64, 0xA4, 0x1A, 0x5C, 0xB0},
+    {"Body Color: Green",  0xB4, 0xE0, 0x4C, 0x6C, 0xA4, 0x1C, 0x3A, 0x74, 0x10},
+    {"Body Color: Pink",   0xF6, 0xA8, 0xC8, 0xD8, 0x64, 0x96, 0xB0, 0x2E, 0x6A},
+    {"Body Color: Red",    0xE2, 0x3A, 0x3E, 0x9C, 0x12, 0x18, 0xB0, 0x16, 0x1E},
+    {"Body Color: Gold",   0xEC, 0xD2, 0x96, 0xB8, 0x94, 0x50, 0x86, 0x60, 0x12},
+};
+#define BODY_THEME_COUNT ((uint32_t)(sizeof(BODY_THEMES) / sizeof(BODY_THEMES[0])))
+#define BODY_COLOR_MAGIC 0xB0D70000u
+
+/* Page 2 sub-menus (virtual screens inside the stock Music Menu page) */
+enum { MENU_ROOT = 0, MENU_MUSIC = 1, MENU_SETTINGS = 2 };
+
+/* UI prefs live in a reserved RAM slot (no writable globals allowed):
+ * 0xB0D70000 | menu_view << 8 | body color idx. Defaults to Black + root "iPod" menu. */
+static uint32_t ui_prefs(void)
+{
+    uint32_t raw = BODY_COLOR_RAW;
+    return ((raw & 0xFFFF0000u) == BODY_COLOR_MAGIC) ? (raw & 0xFFFFu) : 0u;
+}
+
+static uint32_t body_color_idx(void)
+{
+    uint32_t idx = ui_prefs() & 0xFFu;
+    return idx < BODY_THEME_COUNT ? idx : 0u;
+}
+
+static uint8_t menu_view_get(void)
+{
+    uint32_t v = (ui_prefs() >> 8) & 0xFFu;
+    return (v <= MENU_SETTINGS) ? (uint8_t)v : (uint8_t)MENU_ROOT;
+}
+
+static void ui_prefs_set(uint32_t color_idx, uint8_t view)
+{
+    BODY_COLOR_RAW = BODY_COLOR_MAGIC | ((uint32_t)view << 8) | (color_idx & 0xFFu);
+}
+
+static lv_color_t accent_color(void)
+{
+    const body_theme_t *t = &BODY_THEMES[body_color_idx()];
+    return lv_rgb(t->ra, t->ga, t->ba);
+}
+
+static void apply_body_color(lv_obj_t *root)
+{
+    const body_theme_t *t = &BODY_THEMES[body_color_idx()];
+    lv_obj_set_style_bg_color(root, lv_rgb(t->r1, t->g1, t->b1), 0);
+    lv_obj_set_style_bg_grad_color(root, lv_rgb(t->r2, t->g2, t->b2), 0);
+}
+
 static lv_obj_t *make_label(lv_obj_t *parent, const char *txt, lv_color_t col, uint8_t align)
 {
     lv_obj_t *l = lv_label_create(parent);
@@ -186,11 +270,19 @@ static void anim_set_x_cb(void *obj, int32_t v)
 typedef struct {
     uint8_t page_id; /* 2=Menu, 3=Songs, 4=NowPlaying, 6=Artists, 7=Albums */
     bool is_play;
+    uint8_t menu_view;    /* page 2 only: MENU_ROOT / MENU_MUSIC / MENU_SETTINGS */
+    lv_obj_t *hdr_title;  /* centered header title label */
 
-    lv_obj_t *root;       /* 240x320 anodized blue metallic shell */
+    lv_obj_t *root;       /* 240x320 anodized metallic shell (Body Color theme) */
     lv_obj_t *lcd_body;   /* lv_anim horizontal-sliding content pane */
     lv_obj_t *wheel_glow; /* baked INDEXED_4BIT Click Wheel quadrant press glow */
     lv_obj_t *ico_state;  /* baked INDEXED_4BIT header Play/Pause sprite */
+    lv_obj_t *bat_fill;   /* header battery level fill (width = percent) */
+    lv_obj_t *bat_lbl;    /* header battery percent number */
+    lv_obj_t *stock_bat;  /* stock layer_sys battery widget we hid (restored on delete) */
+    int16_t bat_pct;      /* last shown percent (-1 = not yet) */
+    uint32_t bat_ms;      /* last battery poll tick */
+    char bat_txt[4];
     lv_timer_t *timer;    /* 16ms (60 FPS) animation & live sync timer */
     uint8_t last_glow;    /* 0=none, 1=top, 2=bot, 3=left, 4=right, 5=center */
     uint32_t open_ms;     /* timestamp for guaranteed slide-in completion */
@@ -219,7 +311,9 @@ typedef struct {
     /* Now Playing widgets & direct 60 FPS RAM pixel buffers */
     lv_obj_t *lbl_count;
     lv_obj_t *lbl_title;
+    lv_obj_t *lbl_next;     /* "Next: <title>" accent line under the title */
     lv_obj_t *lbl_artist;
+    lv_obj_t *img_heart;    /* Favorite heart over the album art's bottom-right corner */
     lv_obj_t *lbl_elapsed;
     lv_obj_t *lbl_remain;
     lv_obj_t *img_art;
@@ -239,13 +333,27 @@ typedef struct {
     char last_elap[16];
     char last_tot[16];
 
+    /* Favorite heart (optimistic toggle, reconciled with the stock MGR+0x14 flag) */
+    bool fav_shown;
+    bool fav_known;
+    bool fav_pending;
+    uint32_t fav_pend_ms;
+
+    /* "Next:" line request state */
+    bool next_dirty;
+    bool next_waiting;
+    uint32_t next_due_ms;
+    uint32_t next_req_ms;
+    uint32_t next_seq;
+    uint32_t last_mode;
+
     /* List widgets (Music Menu / Songs / Artists / Albums) */
     lv_obj_t *sel_pill;     /* 60 FPS cubic ease-out Aqua blue highlight bar */
     lv_obj_t *scroll_thumb; /* classic iPod right-edge scrollbar thumb */
     lv_obj_t *row_lbl[ROW_COUNT];
     lv_obj_t *row_chev[ROW_COUNT];
     int8_t sel_idx;
-    int8_t menu_top;        /* page 2 vertical scroll offset (0..1 for 7 items in 6 rows) */
+    int8_t menu_top;        /* page 2 vertical scroll offset (sub-menus longer than 6 rows) */
     int8_t vis_idx;         /* row currently covered >=60% by sel_pill (-1 while transitioning) */
     int8_t marquee_idx;     /* row currently running horizontal marquee (-1 while gliding) */
     float pill_y;           /* current animated Y coordinate */
@@ -441,6 +549,39 @@ static void apply_row_colors(ipod_ui_t *ui, int8_t vis)
     }
 }
 
+/* ---------------------------------------------------------------- Page 2 sub-menus
+ *   iPod     : Music, Settings, Shuffle Songs
+ *   Music    : the stock music list (All songs, Last played, Artists, Albums, Favorites, Music folder)
+ *   Settings : Body Color (cycles) */
+static const char *const ROOT_ITEMS[] = {"Music", "Settings", "Shuffle Songs"};
+#define ROOT_ITEM_COUNT 3
+#define ROOT_IDX_MUSIC    0
+#define ROOT_IDX_SETTINGS 1
+#define ROOT_IDX_SHUFFLE  2
+
+static const char *menu_title(uint8_t view)
+{
+    if (view == MENU_MUSIC) return "Music";
+    if (view == MENU_SETTINGS) return "Settings";
+    return "iPod";
+}
+
+/* Number of selectable rows in the current page 2 sub-menu */
+static int menu_count(const ipod_ui_t *ui)
+{
+    if (ui->menu_view == MENU_ROOT) return ROOT_ITEM_COUNT;
+    if (ui->menu_view == MENU_SETTINGS) return 1;
+    return count_valid_rows(2);
+}
+
+/* Last selectable index (scrollbar range) */
+static int list_max_idx(const ipod_ui_t *ui)
+{
+    if (ui->page_id != 2) return ROW_COUNT - 1;
+    int m = menu_count(ui) - 1;
+    return m > 0 ? m : 1;
+}
+
 static void update_list_colors(ipod_ui_t *ui, bool snap_pill)
 {
     float ty = (float)(ui->sel_idx * ROW_H + 2);
@@ -453,7 +594,7 @@ static void update_list_colors(ipod_ui_t *ui, bool snap_pill)
         ui->last_pill_y = ity;
         lv_obj_set_y(ui->sel_pill, ity);
         if (ui->scroll_thumb) {
-            int max_idx = (ui->page_id == 2) ? ROW_COUNT : (ROW_COUNT - 1);
+            int max_idx = list_max_idx(ui);
             int cur_idx = (ui->page_id == 2) ? (ui->menu_top + ui->sel_idx) : ui->sel_idx;
             int16_t sy = (int16_t)((cur_idx * (SCROLL_H - THUMB_H - 2)) / max_idx);
             ui->last_thumb_y = sy;
@@ -474,12 +615,11 @@ static void update_list_colors(ipod_ui_t *ui, bool snap_pill)
 
 static void click_trigger(void);
 static void sync_list_labels(ipod_ui_t *ui);
+static void send_msg_after_click_close(ipod_ui_t *ui, uint32_t page, uint32_t type, uint32_t sub, uint32_t ev);
 
 static void list_step(ipod_ui_t *ui, int dir, bool fast)
 {
-    int n = count_valid_rows(ui->page_id);
-    int menu_total = (ui->page_id == 2) ? (n + 1) : ROW_COUNT;
-    if (ui->page_id != 2) n = ROW_COUNT;
+    int menu_total = (ui->page_id == 2) ? menu_count(ui) : ROW_COUNT;
     int next = ui->sel_idx + dir;
     uint32_t now = lv_tick_get();
     uint32_t cooldown = fast ? 130u : 200u;
@@ -526,14 +666,88 @@ static void list_step(ipod_ui_t *ui, int dir, bool fast)
     update_list_colors(ui, flipped);
 }
 
-static uint32_t list_sel_sub_id(const ipod_ui_t *ui, int8_t row_idx)
+static void start_slide_in(ipod_ui_t *ui)
 {
-    if (ui->page_id == 2) {
-        int virt = (int)ui->menu_top + (int)row_idx;
-        if (virt == 0) return 6u; /* Custom sub_id 6: Shuffle Songs */
-        return (uint32_t)(virt - 1);
+    ui->open_ms = lv_tick_get();
+    ui->slide_done = false;
+    lv_anim_del(ui->lcd_body, NULL);
+    lv_obj_set_x(ui->lcd_body, 120);
+
+    lv_anim_t slide;
+    lv_anim_init(&slide);
+    slide.var = ui->lcd_body;
+    slide.exec_cb = anim_set_x_cb;
+    slide.path_cb = LV_ANIM_PATH_EASE_OUT;
+    slide.start_value = 120;
+    slide.end_value = 0;
+    slide.time = 180;
+    lv_anim_start(&slide);
+}
+
+static void reset_row_cache(ipod_ui_t *ui)
+{
+    /* Sentinel that never matches real text: forces the next sync to rewrite every row + chevron */
+    for (int i = 0; i < ROW_COUNT; i++) {
+        ui->last_row[i][0] = '\x01';
+        ui->last_row[i][1] = '\0';
     }
-    return (uint32_t)row_idx;
+}
+
+/* Switch page 2 between iPod / Music / Settings with the same slide-in as a page change */
+static void menu_switch(ipod_ui_t *ui, uint8_t view, int8_t sel)
+{
+    ui->menu_view = view;
+    ui_prefs_set(body_color_idx(), view);
+    ui->menu_top = 0;
+    ui->sel_idx = sel;
+    if (ui->hdr_title) lv_label_set_text(ui->hdr_title, menu_title(view));
+    reset_row_cache(ui);
+    sync_list_labels(ui);
+    update_list_colors(ui, true);
+    start_slide_in(ui);
+}
+
+/* Select a list row: page 2 sub-menus are handled locally; everything else goes to the stock presenter */
+static void list_select(ipod_ui_t *ui, int8_t row_idx)
+{
+    if (ui->page_id != 2) {
+        send_msg_after_click_close(ui, ui->page_id, 4, (uint32_t)row_idx, 4);
+        return;
+    }
+    int virt = (int)ui->menu_top + (int)row_idx;
+    if (virt < 0 || virt >= menu_count(ui)) return;
+
+    if (ui->menu_view == MENU_ROOT) {
+        if (virt == ROOT_IDX_MUSIC) {
+            click_trigger();
+            menu_switch(ui, MENU_MUSIC, 0);
+        } else if (virt == ROOT_IDX_SETTINGS) {
+            click_trigger();
+            menu_switch(ui, MENU_SETTINGS, 0);
+        } else {
+            send_msg_after_click_close(ui, 2, 4, 6u, 4); /* Custom sub_id 6: Shuffle Songs (CPU0 hook) */
+        }
+    } else if (ui->menu_view == MENU_SETTINGS) {
+        /* Body Color cycles in place */
+        ui_prefs_set((body_color_idx() + 1u) % BODY_THEME_COUNT, ui->menu_view);
+        apply_body_color(ui->root);
+        click_trigger();
+        sync_list_labels(ui);
+    } else {
+        send_msg_after_click_close(ui, 2, 4, (uint32_t)virt, 4); /* Stock music list item */
+    }
+}
+
+/* MENU (Back): Music/Settings -> iPod root locally; root and other pages -> stock back */
+static void menu_back(ipod_ui_t *ui)
+{
+    if (ui->page_id == 2 && ui->menu_view != MENU_ROOT) {
+        click_trigger();
+        menu_switch(ui, MENU_ROOT, (int8_t)(ui->menu_view == MENU_SETTINGS ? ROOT_IDX_SETTINGS : ROOT_IDX_MUSIC));
+        return;
+    }
+    if (ui->page_id == 2) ui_prefs_set(body_color_idx(), MENU_ROOT);
+    view_send_msg(ui->page_id, 1, 0, 0x15);
 }
 
 /* Signal ClickTask to close /dev/audio0 and defer view_send_msg until it is 100% closed */
@@ -699,7 +913,7 @@ static void wheel_event_cb(lv_event_t *e)
             if (ui->is_play) {
                 view_send_msg(4, 1, 0, 0x14); /* Music Settings */
             } else {
-                send_msg_after_click_close(ui, ui->page_id, 4, list_sel_sub_id(ui, ui->sel_idx), 4); /* Select item */
+                list_select(ui, ui->sel_idx); /* Select item */
             }
         } else if (!ui->wheel_scrolled) {
             float tdx = (float)(ui->down_x - WHEEL_CX);
@@ -708,13 +922,13 @@ static void wheel_event_cb(lv_event_t *e)
             float ay = tdy < 0.0f ? -tdy : tdy;
             if (ay >= ax) {
                 if (tdy < 0.0f) {
-                    view_send_msg(ui->page_id, 1, 0, 0x15); /* MENU (Back) */
+                    menu_back(ui); /* MENU (Back) */
                 } else {
                     if (ui->is_play) {
                         send_msg_after_click_close(ui, 4, 5, 1, 4); /* Now Playing: Play / Pause */
                     } else {
                         /* Browse lists (Songs/Artists/Albums/Menu): play or enter selected item */
-                        send_msg_after_click_close(ui, ui->page_id, 4, list_sel_sub_id(ui, ui->sel_idx), 4);
+                        list_select(ui, ui->sel_idx);
                     }
                 }
             } else {
@@ -737,15 +951,222 @@ static void row_tap_cb(lv_event_t *e)
     lv_obj_t *t = lv_event_get_target(e);
     for (int i = 0; i < ROW_COUNT; i++) {
         if (t == ui->row_lbl[i]) {
+            if (ui->page_id == 2 && ((int)ui->menu_top + i) >= menu_count(ui)) break; /* blank row */
             ui->sel_idx = (int8_t)i;
             update_list_colors(ui, false);
-            send_msg_after_click_close(ui, ui->page_id, 4, list_sel_sub_id(ui, (int8_t)i), 4);
+            list_select(ui, (int8_t)i);
             break;
         }
     }
 }
 
+/* ---------------------------------------------------------------- Favorite heart (album-art tap) */
+/* Skewed cover quad inside the 62x72 album-art image (matches gen_assets.make_album_art_3d) */
+#define ART_COVER_X0    2
+#define ART_COVER_X1    58
+#define ART_COVER_TOP_L 1
+#define ART_COVER_BOT_L 57
+#define ART_COVER_TOP_R 6
+#define ART_COVER_BOT_R 52
+#define ART_HIT_MARGIN  3
+#define FAV_PENDING_MS  1500u
+
+static void set_heart(ipod_ui_t *ui, bool fav)
+{
+    ui->fav_shown = fav;
+    ui->fav_known = true;
+    if (ui->img_heart) lv_img_set_src(ui->img_heart, fav ? &img_heart_on : &img_heart_off);
+}
+
+static bool point_in_cover(lv_obj_t *art, int16_t px, int16_t py)
+{
+    int16_t ox, oy;
+    lv_obj_get_origin(art, &ox, &oy);
+    int lx = px - ox, ly = py - oy;
+    if (lx < ART_COVER_X0 - ART_HIT_MARGIN || lx > ART_COVER_X1 + ART_HIT_MARGIN) return false;
+    int span = ART_COVER_X1 - ART_COVER_X0;
+    int ux = lx - ART_COVER_X0;
+    if (ux < 0) ux = 0;
+    if (ux > span) ux = span;
+    int top = ART_COVER_TOP_L + ((ART_COVER_TOP_R - ART_COVER_TOP_L) * ux) / span;
+    int bot = ART_COVER_BOT_L + ((ART_COVER_BOT_R - ART_COVER_BOT_L) * ux) / span;
+    return ly >= top - ART_HIT_MARGIN && ly <= bot + ART_HIT_MARGIN;
+}
+
+static void art_tap_cb(lv_event_t *e)
+{
+    ipod_ui_t *ui = (ipod_ui_t *)e->user_data;
+    if (!ui || !ui->is_play) return;
+    lv_obj_t *t = lv_event_get_target(e);
+    if (t != ui->img_heart) {
+        void *indev = lv_indev_get_act();
+        if (!indev) return;
+        int16_t px, py;
+        lv_indev_read_point(indev, &px, &py);
+        if (!point_in_cover(ui->img_art, px, py)) return; /* reflection / white margin: ignore */
+    }
+    /* Stock Now Playing presenter (CPU0) toggles the like flag in the SD media DB (0xD55ECC) */
+    view_send_msg(4, 5, FW_NP_SUB_FAVORITE, 4);
+    click_trigger();
+    set_heart(ui, !ui->fav_shown); /* optimistic; reconciled with MGR+0x14 in the timer */
+    ui->fav_pending = true;
+    ui->fav_pend_ms = lv_tick_get();
+    /* Removing from a playing Favorites list changes the list: refresh "Next:" */
+    ui->next_dirty = true;
+    ui->next_due_ms = lv_tick_get() + 300u;
+}
+
+static void sync_favorite(ipod_ui_t *ui)
+{
+    bool real = fw_music_is_fav();
+    if (ui->fav_pending) {
+        if (real == ui->fav_shown || (lv_tick_get() - ui->fav_pend_ms) >= FAV_PENDING_MS) ui->fav_pending = false;
+        else return;
+    }
+    if (!ui->fav_known || real != ui->fav_shown) set_heart(ui, real);
+}
+
+/* ---------------------------------------------------------------- "Next:" line */
+static void sync_next_line(ipod_ui_t *ui)
+{
+    uint32_t now = lv_tick_get();
+    uint32_t mode = fw_music_loop_mode();
+    if (mode != ui->last_mode) {
+        ui->last_mode = mode;
+        ui->next_dirty = true;
+        ui->next_due_ms = now + 100u;
+    }
+
+    next_ctx_t *ctx = get_next_ctx();
+    if (!ctx) return;
+
+    /* Apply a fresh answer from CPU0 */
+    uint32_t seq = ctx->seq;
+    if (seq != ui->next_seq) {
+        ui->next_seq = seq;
+        ui->next_waiting = false;
+        __sync_synchronize();
+        if (ctx->has_next && ctx->title[0]) {
+            char buf[NEXT_TITLE_MAX + 8];
+            static const char pfx[] = "Next: ";
+            size_t j = 0;
+            for (size_t k = 0; pfx[k]; k++) buf[j++] = pfx[k];
+            for (size_t k = 0; ctx->title[k] && k < NEXT_TITLE_MAX && j + 1 < sizeof(buf); k++) {
+                char c = ctx->title[k];
+                buf[j++] = (c == '\r' || c == '\n') ? ' ' : c;
+            }
+            buf[j] = '\0';
+            lv_label_set_text(ui->lbl_next, buf);
+            lv_obj_clear_flag(ui->lbl_next, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(ui->lbl_next, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
+    /* Re-ask if CPU0 never answered (message dropped while the presenter was busy) */
+    if (ui->next_waiting && (now - ui->next_req_ms) >= 2000u) {
+        ui->next_waiting = false;
+        ui->next_dirty = true;
+        ui->next_due_ms = now;
+    }
+
+    if (ui->next_dirty && !ui->pending_msg && (int32_t)(now - ui->next_due_ms) >= 0) {
+        ui->next_dirty = false;
+        ui->next_waiting = true;
+        ui->next_req_ms = now;
+        view_send_msg(4, 5, NEXT_INFO_SUB, 4);
+    }
+}
+
 /* ---------------------------------------------------------------- 16ms (60 FPS) Animation & Sync Timer */
+/* ---------------------------------------------------------------- Header battery */
+#define BAT_W      34 /* outline incl. 1px border */
+#define BAT_H      17
+#define BAT_FILL_W (BAT_W - 4)
+#define BAT_FILL_H (BAT_H - 4)
+
+/* Stock battery lives on lv_layer_sys (above our shell): keep it hidden while the iPod UI is up */
+static void hide_stock_battery(ipod_ui_t *ui)
+{
+    lv_obj_t *sb = fw_stock_bat_obj();
+    if (!sb) return;
+    if (!lv_obj_is_hidden(sb)) {
+        lv_obj_add_flag(sb, LV_OBJ_FLAG_HIDDEN);
+        ui->stock_bat = sb;
+    }
+}
+
+static void update_battery(ipod_ui_t *ui, bool force)
+{
+    uint32_t now = lv_tick_get();
+    if (!force && (now - ui->bat_ms) < 500u) return;
+    ui->bat_ms = now;
+    hide_stock_battery(ui);
+
+    int pct = (int)fw_bat_percent();
+    if (pct > 100) pct = 100;
+    if (!force && pct == ui->bat_pct) return;
+    bool low_changed = (ui->bat_pct < 0) || ((ui->bat_pct <= 20) != (pct <= 20));
+    ui->bat_pct = (int16_t)pct;
+
+    lv_coord_t w = (lv_coord_t)((pct * BAT_FILL_W + 50) / 100);
+    if (w < 1) w = 1;
+    lv_obj_set_width(ui->bat_fill, w);
+    if (low_changed) {
+        if (pct <= 20) {
+            lv_obj_set_style_bg_color(ui->bat_fill, lv_rgb(0xFF, 0x8C, 0x7C), 0);
+            lv_obj_set_style_bg_grad_color(ui->bat_fill, lv_rgb(0xD8, 0x30, 0x24), 0);
+        } else {
+            lv_obj_set_style_bg_color(ui->bat_fill, lv_rgb(0x9C, 0xF0, 0x8E), 0);
+            lv_obj_set_style_bg_grad_color(ui->bat_fill, lv_rgb(0x38, 0xB4, 0x3C), 0);
+        }
+    }
+
+    char *b = ui->bat_txt;
+    if (pct >= 100) { b[0] = '1'; b[1] = '0'; b[2] = '0'; b[3] = '\0'; }
+    else if (pct >= 10) { b[0] = (char)('0' + pct / 10); b[1] = (char)('0' + pct % 10); b[2] = '\0'; }
+    else { b[0] = (char)('0' + pct); b[1] = '\0'; }
+    lv_label_set_text(ui->bat_lbl, b);
+}
+
+static void build_battery(ipod_ui_t *ui, lv_obj_t *hdr)
+{
+    /* Metallic outline */
+    lv_obj_t *bat = lv_obj_create(hdr);
+    style_clean_box(bat);
+    lv_obj_set_pos(bat, BODY_W - BAT_W - 5, (HDR_H - 1 - BAT_H) / 2);
+    lv_obj_set_size(bat, BAT_W, BAT_H);
+    lv_obj_set_style_radius(bat, 3, 0);
+    lv_obj_set_style_border_width(bat, 1, 0);
+    lv_obj_set_style_border_color(bat, lv_rgb(0x42, 0x4C, 0x58), 0);
+    lv_obj_set_style_bg_color(bat, lv_rgb(0xF4, 0xF7, 0xFA), 0);
+    lv_obj_set_style_bg_grad_color(bat, lv_rgb(0xD2, 0xD8, 0xE0), 0);
+    lv_obj_set_style_bg_grad_dir(bat, LV_GRAD_DIR_VER, 0);
+
+    /* Right nub */
+    lv_obj_t *nub = lv_obj_create(hdr);
+    style_clean_box(nub);
+    lv_obj_set_pos(nub, BODY_W - 5, (HDR_H - 1 - 7) / 2);
+    lv_obj_set_size(nub, 2, 7);
+    lv_obj_set_style_radius(nub, 1, 0);
+    lv_obj_set_style_bg_color(nub, lv_rgb(0x42, 0x4C, 0x58), 0);
+
+    /* Glossy level fill (inside the 1px border with a 1px gap) */
+    ui->bat_fill = lv_obj_create(bat);
+    style_clean_box(ui->bat_fill);
+    lv_obj_set_pos(ui->bat_fill, 1, 1);
+    lv_obj_set_size(ui->bat_fill, BAT_FILL_W, BAT_FILL_H);
+    lv_obj_set_style_radius(ui->bat_fill, 2, 0);
+    lv_obj_set_style_bg_grad_dir(ui->bat_fill, LV_GRAD_DIR_VER, 0);
+
+    /* Percent number, centered over the fill */
+    ui->bat_lbl = make_label(bat, "", lv_rgb(0x10, 0x14, 0x18), LV_TEXT_ALIGN_CENTER);
+    lv_obj_align(ui->bat_lbl, LV_ALIGN_CENTER, 0, 0);
+
+    ui->bat_pct = -1;
+    update_battery(ui, true);
+}
+
 static void ipod_timer_cb(lv_timer_t *t)
 {
     ipod_ui_t *ui = (ipod_ui_t *)t->user_data;
@@ -759,6 +1180,8 @@ static void ipod_timer_cb(lv_timer_t *t)
             return;
         }
     }
+
+    update_battery(ui, false);
 
     /* Guaranteed 180ms cubic ease-out slide-in completion (protects against stock page-pop lv_anim clears) */
     if (!ui->slide_done) {
@@ -804,6 +1227,8 @@ static void ipod_timer_cb(lv_timer_t *t)
             /* Track counter ("6/15" -> "6 of 15") */
             const char *cnt = lv_label_get_text_fast(sp->track_cnt);
             if (rom_strcmp(cnt, ui->last_count) != 0) {
+                ui->next_dirty = true;
+                ui->next_due_ms = lv_tick_get() + 300u;
                 char buf[32];
                 fmt_track_of(buf, sizeof(buf), cnt);
                 lv_label_set_text(ui->lbl_count, buf);
@@ -816,6 +1241,10 @@ static void ipod_timer_cb(lv_timer_t *t)
             /* Song Title */
             const char *ttl = lv_label_get_text_fast(sp->title);
             if (rom_strcmp(ttl, ui->last_title) != 0) {
+                /* Track changed: the stock flag is reloaded per track, so drop any optimistic heart */
+                ui->fav_pending = false;
+                ui->next_dirty = true;
+                ui->next_due_ms = lv_tick_get() + 300u;
                 lv_label_set_text(ui->lbl_title, ttl[0] ? ttl : "Now Playing");
                 size_t n = rom_strlen(ttl);
                 if (n >= sizeof(ui->last_title)) n = sizeof(ui->last_title) - 1;
@@ -860,6 +1289,9 @@ static void ipod_timer_cb(lv_timer_t *t)
                 rom_memcpy(ui->last_tot, tot, n2);
                 ui->last_tot[n2] = '\0';
             }
+
+            sync_favorite(ui);
+            sync_next_line(ui);
         }
 
         /* 60 FPS sub-pixel Glossy Aqua Progress Bar */
@@ -909,7 +1341,7 @@ static void ipod_timer_cb(lv_timer_t *t)
             apply_row_colors(ui, vis);
 
             if (ui->scroll_thumb) {
-                float max_pill = (float)(((ui->page_id == 2) ? ROW_COUNT : (ROW_COUNT - 1)) * ROW_H);
+                float max_pill = (float)(list_max_idx(ui) * ROW_H);
                 float cur_pill = (ui->pill_y - 2.0f) + (float)((ui->page_id == 2) ? (ui->menu_top * ROW_H) : 0);
                 float frac = cur_pill / (max_pill > 1.0f ? max_pill : 1.0f);
                 if (frac < 0.0f) frac = 0.0f;
@@ -936,7 +1368,10 @@ static void sync_list_labels(ipod_ui_t *ui)
         const char *txt;
         if (ui->page_id == 2) {
             int virt = (int)ui->menu_top + i;
-            txt = (virt == 0) ? "Shuffle Songs" : lv_label_get_text_fast(get_stock_row_label(2, virt - 1));
+            if (virt >= menu_count(ui)) txt = "";
+            else if (ui->menu_view == MENU_ROOT) txt = ROOT_ITEMS[virt];
+            else if (ui->menu_view == MENU_SETTINGS) txt = BODY_THEMES[body_color_idx()].label;
+            else txt = lv_label_get_text_fast(get_stock_row_label(2, virt));
         } else {
             txt = lv_label_get_text_fast(get_stock_row_label(ui->page_id, i));
         }
@@ -966,6 +1401,10 @@ static void ipod_delete_cb(lv_event_t *e)
     ipod_ui_t *ui = (ipod_ui_t *)e->user_data;
     if (!ui) return;
     if (ui->lcd_body) lv_anim_del(ui->lcd_body, NULL);
+    /* Give the stock battery back to non-iPod pages (the next iPod page hides it again) */
+    if (ui->stock_bat && ui->stock_bat == fw_stock_bat_obj()) {
+        lv_obj_clear_flag(ui->stock_bat, LV_OBJ_FLAG_HIDDEN);
+    }
     if (ui->timer) {
         lv_timer_del(ui->timer);
         ui->timer = NULL;
@@ -1005,18 +1444,19 @@ static void build_ipod_shell(lv_obj_t *stock_container, uint8_t page_id, const c
     ui->marquee_idx = -1;
     ui->last_pill_y = -1;
     ui->last_thumb_y = -1;
+    ui->menu_view = (page_id == 2) ? menu_view_get() : (uint8_t)MENU_ROOT;
+    reset_row_cache(ui);
 
     /* Keep stock widgets alive (so CPU0 updates them) but hidden */
     hide_all_children(stock_container);
 
-    /* 1. Full-screen Anodized Metallic Blue iPod Body (240x320) */
+    /* 1. Full-screen Anodized Metallic iPod Body (240x320, color from Body Color theme) */
     lv_obj_t *root = lv_obj_create(stock_container);
     ui->root = root;
     style_clean_box(root);
     lv_obj_set_pos(root, 0, 0);
     lv_obj_set_size(root, SCR_W, SCR_H);
-    lv_obj_set_style_bg_color(root, lv_rgb(0x4A, 0x92, 0xD4), 0);
-    lv_obj_set_style_bg_grad_color(root, lv_rgb(0x28, 0x64, 0xA4), 0);
+    apply_body_color(root);
     lv_obj_set_style_bg_grad_dir(root, LV_GRAD_DIR_VER, 0);
     lv_obj_add_event_cb(root, ipod_delete_cb, LV_EVENT_DELETE, ui);
 
@@ -1048,14 +1488,14 @@ static void build_ipod_shell(lv_obj_t *stock_container, uint8_t page_id, const c
     lv_obj_set_pos(ui->ico_state, 6, 4);
 
     /* Centered header title */
-    lv_obj_t *ht = make_label(hdr, hdr_title, lv_rgb(0x14, 0x18, 0x1E), LV_TEXT_ALIGN_CENTER);
+    lv_obj_t *ht = make_label(hdr, (page_id == 2) ? menu_title(ui->menu_view) : hdr_title,
+                              lv_rgb(0x14, 0x18, 0x1E), LV_TEXT_ALIGN_CENTER);
     lv_obj_set_width(ht, 140);
     lv_obj_align(ht, LV_ALIGN_CENTER, 0, 0);
+    ui->hdr_title = ht;
 
-    /* Right baked INDEXED_4BIT glossy green iPod Battery sprite */
-    lv_obj_t *bat = lv_img_create(hdr);
-    lv_img_set_src(bat, &img_ico_battery);
-    lv_obj_set_pos(bat, BODY_W - 28, 4);
+    /* Right live battery: level fill + percent number (replaces the stock layer_sys battery) */
+    build_battery(ui, hdr);
 
     /* 4. Inner LCD body — animated via LVGL built-in lv_anim horizontal slide-in! */
     lv_obj_t *body = lv_obj_create(lcd);
@@ -1064,16 +1504,7 @@ static void build_ipod_shell(lv_obj_t *stock_container, uint8_t page_id, const c
     lv_obj_set_pos(body, 120, HDR_H);
     lv_obj_set_size(body, BODY_W, BODY_H);
     lv_obj_set_style_bg_color(body, lv_rgb(0xFF, 0xFF, 0xFF), 0);
-
-    lv_anim_t slide;
-    lv_anim_init(&slide);
-    slide.var = body;
-    slide.exec_cb = anim_set_x_cb;
-    slide.path_cb = LV_ANIM_PATH_EASE_OUT;
-    slide.start_value = 120;
-    slide.end_value = 0;
-    slide.time = 180;
-    lv_anim_start(&slide);
+    start_slide_in(ui);
 
     if (is_play) {
         /* ---- 60 FPS NOW PLAYING SCREEN ---- */
@@ -1098,16 +1529,38 @@ static void build_ipod_shell(lv_obj_t *stock_container, uint8_t page_id, const c
             lv_img_set_src(ui->img_art, &img_album_default);
         }
 
-        /* Song Title & Artist on right of 3D album art */
+        /* Tap the skewed album-art cover to toggle Favorite */
+        lv_obj_add_flag(ui->img_art, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(ui->img_art, art_tap_cb, LV_EVENT_CLICKED, ui);
+
+        /* Favorite heart over the cover's bottom-right corner (cover corner = art-local (58, 52)) */
+        ui->img_heart = lv_img_create(body);
+        lv_img_set_src(ui->img_heart, &img_heart_off);
+        lv_obj_set_pos(ui->img_heart, 6 + ART_COVER_X1 - 7, 17 + ART_COVER_BOT_R - 7);
+        lv_obj_add_flag(ui->img_heart, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(ui->img_heart, art_tap_cb, LV_EVENT_CLICKED, ui);
+
+        /* Song Title, "Next:" line & Artist on right of 3D album art */
         ui->lbl_title = make_label(body, "Now Playing", lv_rgb(0x10, 0x12, 0x16), LV_TEXT_ALIGN_LEFT);
         lv_label_set_long_mode(ui->lbl_title, LV_LABEL_LONG_SCROLL_CIRCULAR);
         lv_obj_set_width(ui->lbl_title, 140);
-        lv_obj_set_pos(ui->lbl_title, 76, 24);
+        lv_obj_set_pos(ui->lbl_title, 76, 22);
+
+        ui->lbl_next = make_label(body, "", accent_color(), LV_TEXT_ALIGN_LEFT);
+        lv_label_set_long_mode(ui->lbl_next, LV_LABEL_LONG_SCROLL_CIRCULAR);
+        lv_obj_set_width(ui->lbl_next, 140);
+        lv_obj_set_pos(ui->lbl_next, 76, 40);
+        lv_obj_add_flag(ui->lbl_next, LV_OBJ_FLAG_HIDDEN);
+        ui->next_dirty = true;
+        ui->next_due_ms = lv_tick_get() + 200u;
+        ui->last_mode = fw_music_loop_mode();
+        next_ctx_t *nctx = get_next_ctx();
+        ui->next_seq = nctx ? nctx->seq : 0u;
 
         ui->lbl_artist = make_label(body, "", lv_rgb(0x40, 0x48, 0x54), LV_TEXT_ALIGN_LEFT);
         lv_label_set_long_mode(ui->lbl_artist, LV_LABEL_LONG_SCROLL_CIRCULAR);
         lv_obj_set_width(ui->lbl_artist, 140);
-        lv_obj_set_pos(ui->lbl_artist, 76, 48);
+        lv_obj_set_pos(ui->lbl_artist, 76, 58);
 
         /* 60 FPS Direct Pixel-Buffer Glossy Aqua Progress Bar (208x11, 3.3KB RAM) */
         ui->img_bar = lv_img_create(body);
@@ -1289,6 +1742,7 @@ __attribute__((used)) void hook_page2_process(void *msg)
             *(uint32_t *)(FW_MUSIC_MGR + 0x08) = 0u;
             fw_music_set_play_time(0u);
             fw_music_set_cur_idx(idx);
+            fw_music_fav_refresh(); /* reload the Favorite flag for the new track (0xD55BFC) */
             fw_music_cmd(0u);
             fw_music_sync_play();
             fw_page_switch(page, type, 1u, 4u);
@@ -1296,6 +1750,103 @@ __attribute__((used)) void hook_page2_process(void *msg)
         }
     }
     stock_page2_process(msg);
+}
+
+static uint32_t next_rand(next_ctx_t *c)
+{
+    uint32_t s = c->rng ^ rom_tick_count() ^ 0x9E3779B9u;
+    s ^= s << 13;
+    s ^= s >> 17;
+    s ^= s << 5;
+    c->rng = s;
+    return s;
+}
+
+/* CPU0 (Now Playing presenter task): work out the next track the player will start and fetch its name.
+ * Mirrors the player's forward-skip rule; in shuffle mode the pick is planned here and enforced by
+ * hook_shuffle_next, so the "Next:" line is always what actually plays. */
+static void next_info_fill(next_ctx_t *c)
+{
+    uint32_t type  = FW_PLAYER[0x10];
+    uint32_t total = *(volatile const uint32_t *)(FW_PLAYER + 0x14);
+    uint32_t cur   = *(volatile const uint32_t *)(FW_PLAYER + 0x18);
+    uint32_t mode  = fw_music_loop_mode();
+    bool ok = false;
+    uint32_t nxt = 0u;
+
+    if (total > 0u && cur < total) {
+        if (mode == 0u) {          /* Repeat all: sequential, wraps */
+            if (total > 1u) {
+                nxt = (cur + 1u < total) ? (cur + 1u) : 0u;
+                ok = true;
+            }
+        } else if (mode == 1u) {   /* Shuffle: keep an existing plan for this track, else plan one */
+            if (total > 1u) {
+                if (c->plan_valid && c->plan_cur == cur && c->plan_total == total &&
+                    c->plan_next < total && c->plan_next != cur) {
+                    nxt = c->plan_next;
+                } else {
+                    nxt = next_rand(c) % (total - 1u);
+                    if (nxt >= cur) nxt++;
+                    c->plan_valid = 0u;
+                    __sync_synchronize();
+                    c->plan_cur = cur;
+                    c->plan_total = total;
+                    c->plan_next = nxt;
+                    __sync_synchronize();
+                    c->plan_valid = 1u;
+                }
+                ok = true;
+            }
+        } else if (mode == 2u) {   /* Repeat one: the same track plays again */
+            nxt = cur;
+            ok = true;
+        }
+    }
+
+    c->has_next = 0u;
+    rom_memset(c->title, 0, sizeof(c->title));
+    if (ok && fw_music_get_name(type, nxt, c->title, 1u) == 1) {
+        c->title[NEXT_TITLE_MAX - 1u] = '\0';
+        c->has_next = 1u;
+    }
+    __sync_synchronize();
+    c->seq = c->seq + 1u;
+}
+
+/* CPU0 Now Playing presenter hook: custom sub NEXT_INFO_SUB answers the "Next:" query */
+__attribute__((used)) void hook_page4_process(void *msg)
+{
+    if (msg) {
+        const uint8_t *m = (const uint8_t *)msg;
+        uint8_t  msg_type = m[0x02];
+        uint16_t page     = *(const uint16_t *)(m + 0x08);
+        uint16_t type     = *(const uint16_t *)(m + 0x0A);
+        uint16_t sub_id   = *(const uint16_t *)(m + 0x0C);
+        uint16_t ev_flag  = *(const uint16_t *)(m + 0x0E);
+        uint16_t ev_code  = *(const uint16_t *)(m + 0x14);
+        if (msg_type == 6u && page == 4u && type == 5u && sub_id == NEXT_INFO_SUB && ev_flag == 1u && ev_code == 4u) {
+            next_ctx_t *c = get_next_ctx();
+            if (c) next_info_fill(c);
+            return;
+        }
+    }
+    stock_page4_process(msg);
+}
+
+/* CPU0 player task: forward-skip shuffle pick. Use the planned "Next:" track when it is for this
+ * exact position, otherwise fall back to the stock random pick. */
+__attribute__((used)) uint32_t hook_shuffle_next(uint32_t cur, uint32_t total)
+{
+    next_ctx_t *c = get_next_ctx();
+    if (c && c->plan_valid) {
+        __sync_synchronize();
+        uint32_t nxt = c->plan_next;
+        if (c->plan_cur == cur && c->plan_total == total && total > 1u && nxt < total && nxt != cur) {
+            return nxt;
+        }
+    }
+    return stock_shuffle_pick(cur, total);
 }
 #endif
 
@@ -1342,8 +1893,10 @@ static void click_audio_task(void *arg)
         }
         last_seq = seq;
 
-        /* Never interrupt active music playback */
-        if (dev_is_busy("/dev/audio0")) {
+        /* Never interrupt active music playback. With Bluetooth earbuds connected the click would come
+         * out of the device speaker (the earbuds are fed by the player's own A2DP/SBC output, not by
+         * /dev/audio0), so stay silent while the A2DP source stream is open. */
+        if (dev_is_busy("/dev/audio0") || fw_a2dp_src_open()) {
             continue;
         }
 
@@ -1726,6 +2279,12 @@ __attribute__((used)) void hook_cpu0_start(uint32_t a, uint32_t b, uint32_t c, u
     fw_watchdog_setup(a, b, c, d);
     CLICK_SEQ = CLICK_IDLE_MAGIC;
     SHOT_CTX_RAW = 0u;
+    NEXT_CTX_RAW = 0u;
+    next_ctx_t *nctx = (next_ctx_t *)fw_os_calloc(1u, sizeof(next_ctx_t));
+    if (fw_is_ram(nctx)) {
+        nctx->rng = rom_tick_count() ^ 0xA5A5F00Du;
+        NEXT_CTX_RAW = (uint32_t)(uintptr_t)nctx;
+    }
     /* 0x280 words (2.5 KB) stack leaves extra CPU0 FreeRTOS heap headroom for FLAC decoding */
     fw_task_create(click_audio_task, NULL, "ClickTask", 6, 0x280);
     shot_ctx_t *sctx = (shot_ctx_t *)fw_os_calloc(1u, sizeof(shot_ctx_t));

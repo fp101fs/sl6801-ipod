@@ -5,7 +5,8 @@ Generate 4x supersampled anti-aliased assets for the 60 FPS Blue iPod Classic UI
   - gen/album_default.h  : 62x72 3D-tilted Album Art + Glossy Floor Reflection with
                            dual-bank specular sheen palette (LV_IMG_CF_INDEXED_8BIT)
   - gen/sprites.h        : Compact LV_IMG_CF_INDEXED_4BIT baked sprites for
-                           Play, Pause, Battery, and 5 Click Wheel quadrant press glows
+                           Play, Pause, Favorite hearts (filled / outline),
+                           and 5 Click Wheel quadrant press glows
   - gen/click_pcm.h      : 44.1 kHz soft-limited Click Wheel audio PCM
 """
 import math
@@ -25,7 +26,7 @@ def write_indexed8_header(img: Image.Image, path: str, sym: str, transparent_bg:
     if transparent_bg:
         rgba = img.convert("RGBA")
         # Reserve palette index 0 for fully transparent; quantize opaque pixels to 255 colors
-        rgb_img = Image.new("RGB", (w, h), (40, 100, 164))
+        rgb_img = Image.new("RGB", (w, h), (18, 20, 24))
         rgb_img.paste(rgba, mask=rgba.split()[3])
         pal_img = rgb_img.quantize(colors=255, method=Image.Quantize.MEDIANCUT)
         raw_pal = pal_img.getpalette()
@@ -193,27 +194,22 @@ def make_clickwheel() -> Image.Image:
     r_in = 25 * S
     draw.ellipse(
         (cx - r_out - 2 * S, cy - r_out - 1 * S, cx + r_out + 2 * S, cy + r_out + 3 * S),
-        fill=(24, 72, 126, 255),
+        fill=(18, 20, 24, 255),
     )
 
     # Pure crisp white Click Wheel ring
     draw.ellipse((cx - r_out, cy - r_out, cx + r_out, cy + r_out), fill=(248, 250, 252, 255))
     draw.ellipse((cx - r_out + S, cy - r_out + S, cx + r_out - S, cy + r_out - S), fill=(255, 255, 255, 255))
 
-    # Recessed anodized blue center button
-    draw.ellipse((cx - r_in - S, cy - r_in - S, cx + r_in + S, cy + r_in + S), fill=(28, 76, 128, 255))
+    # Neutral silver-white center button (matches any body color)
+    draw.ellipse((cx - r_in - S, cy - r_in - S, cx + r_in + S, cy + r_in + S), fill=(200, 204, 210, 255))
     for y in range(cy - r_in, cy + r_in + 1):
         for x in range(cx - r_in, cx + r_in + 1):
             dx, dy = x - cx, y - cy
-            d2 = dx * dx + dy * dy
-            if d2 <= r_in * r_in:
-                nx = (dx + r_in * 0.3) / (r_in * 1.4)
-                ny = (dy + r_in * 0.3) / (r_in * 1.4)
-                rad = min(1.0, math.hypot(nx, ny))
-                r = int(max(24, min(110, 86 - 52 * rad)))
-                g = int(max(82, min(176, 158 - 64 * rad)))
-                b = int(max(142, min(226, 218 - 62 * rad)))
-                px[x, y] = (r, g, b, 255)
+            if dx * dx + dy * dy <= r_in * r_in:
+                t = (dy + r_in) / (2 * r_in)
+                v = int(252 - 22 * t)
+                px[x, y] = (v, v, min(255, v + 3), 255)
 
     # Crisp iPod light-gray markings
     lbl = (176, 182, 190, 255)
@@ -345,25 +341,34 @@ def make_pause_icon() -> Image.Image:
     return img.resize((12, 12), Image.Resampling.LANCZOS)
 
 
-def make_battery_icon() -> Image.Image:
+def _heart_points(cx: float, cy: float, scale: float, steps: int = 96) -> list:
+    """Classic parametric heart curve centered on (cx, cy)."""
+    pts = []
+    for i in range(steps):
+        t = 2.0 * math.pi * i / steps
+        x = 16.0 * math.sin(t) ** 3
+        y = 13.0 * math.cos(t) - 5.0 * math.cos(2 * t) - 2.0 * math.cos(3 * t) - math.cos(4 * t)
+        pts.append((cx + x * scale, cy - (y + 2.5) * scale))
+    return pts
+
+
+def make_heart_icon(filled: bool) -> Image.Image:
+    """14x13 Favorite heart for the Now Playing album-art corner (filled = favorite, outline = not)."""
     S = 4
-    img = Image.new("RGBA", (24 * S, 12 * S), (0, 0, 0, 0))
+    W, H = 14, 13
+    img = Image.new("RGBA", (W * S, H * S), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    # Metallic outer body
-    d.rounded_rectangle((1 * S, 1 * S, 20 * S, 10 * S), radius=2 * S, fill=(232, 238, 244, 255), outline=(66, 76, 88, 255), width=S)
-    # Right nub
-    d.rectangle((20 * S, 3 * S, 22 * S + 2, 8 * S), fill=(66, 76, 88, 255))
-    # Glossy Apple green gradient fill
-    px = img.load()
-    for y in range(2 * S + 1, 9 * S):
-        t = (y - 2 * S) / float(7 * S)
-        if t < 0.45:
-            r, g, b = int(134 - 40 * t), int(238 - 18 * t), int(146 - 42 * t)
-        else:
-            r, g, b = int(52 - 18 * t), int(186 - 50 * t), int(68 - 22 * t)
-        for x in range(2 * S + 1, 18 * S):
-            px[x, y] = (r, g, b, 255)
-    return img.resize((24, 12), Image.Resampling.LANCZOS)
+    cx, cy = W * S / 2.0, H * S / 2.0
+    # White halo so the heart reads over any album art
+    d.polygon(_heart_points(cx, cy, 0.40 * S), fill=(255, 255, 255, 255))
+    if filled:
+        d.polygon(_heart_points(cx, cy, 0.33 * S), fill=(178, 22, 52, 255))
+        d.polygon(_heart_points(cx, cy, 0.27 * S), fill=(232, 52, 84, 255))
+        d.ellipse((cx - 3.2 * S, cy - 3.6 * S, cx - 1.2 * S, cy - 1.8 * S), fill=(255, 168, 182, 255))
+    else:
+        d.polygon(_heart_points(cx, cy, 0.33 * S), fill=(96, 104, 116, 255))
+        d.polygon(_heart_points(cx, cy, 0.22 * S), fill=(255, 255, 255, 255))
+    return img.resize((W, H), Image.Resampling.LANCZOS)
 
 
 def make_wheel_glow(kind: str) -> Image.Image:
@@ -414,12 +419,12 @@ def write_click_pcm_header(mp3_path: str, out_path: str) -> None:
     clip = samples[start : start + 1024]
     while len(clip) < 1024:
         clip.append(0)
-    # Soft-limited click at 50% volume (peak ~7750) for subtle, crisp tactile feedback
+    # Soft-limited click at ~35% volume (peak ~5425 = 70% of the previous 7750) for subtle, crisp tactile feedback
     norm = []
     for s in clip:
         x = (s / peak) * 3.2
         y = math.tanh(x)
-        norm.append(max(-32767, min(32767, int(round(y * 7750.0)))))
+        norm.append(max(-32767, min(32767, int(round(y * 5425.0)))))
 
     with open(out_path, "w") as f:
         f.write("#pragma once\n#include <stdint.h>\n\n")
@@ -439,12 +444,13 @@ if __name__ == "__main__":
         [
             ("img_ico_play", make_play_icon(), (220, 224, 232)),
             ("img_ico_pause", make_pause_icon(), (220, 224, 232)),
-            ("img_ico_battery", make_battery_icon(), (220, 224, 232)),
+            ("img_heart_on", make_heart_icon(True), (255, 255, 255)),
+            ("img_heart_off", make_heart_icon(False), (255, 255, 255)),
             ("img_glow_top", make_wheel_glow("top"), (255, 255, 255)),
             ("img_glow_bot", make_wheel_glow("bot"), (255, 255, 255)),
             ("img_glow_left", make_wheel_glow("left"), (255, 255, 255)),
             ("img_glow_right", make_wheel_glow("right"), (255, 255, 255)),
-            ("img_glow_center", make_wheel_glow("center"), (56, 128, 198)),
+            ("img_glow_center", make_wheel_glow("center"), (240, 242, 246)),
         ],
         os.path.join(OUT_DIR, "sprites.h"),
     )

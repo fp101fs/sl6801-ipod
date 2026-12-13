@@ -35,6 +35,12 @@ HOOKS = [
     ("hook_cpu0_start",          0x00D4E866, 0x00D9DD10),
     ("hook_lv_timer_handler",    0x00D4ECD4, 0x00DB0408),
     ("hook_page2_process",       0x00D688CE, 0x00D5A608),
+    ("hook_page4_process",       0x00D688DA, 0x00D6073C),
+    # Player forward-skip shuffle picks (next key / end of track) -> planned "Next:" track
+    ("hook_shuffle_next",        0x00D9920A, 0x00D98014),
+    ("hook_shuffle_next",        0x00D99A70, 0x00D98014),
+    ("hook_shuffle_next",        0x00D9A73E, 0x00D98014),
+    ("hook_shuffle_next",        0x00D9ADDA, 0x00D98014),
 ]
 
 LITERAL_HOOKS = [

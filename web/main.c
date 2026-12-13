@@ -9,6 +9,9 @@
 
 volatile uint32_t g_web_click_seq = 0xFFFFFFFEu;
 volatile uint32_t g_web_shot_ctx  = 0u;
+volatile uint32_t g_web_body_color = 0u;
+volatile uint32_t g_web_next_ctx = 0u;
+static next_ctx_t g_next_ctx;
 static uint32_t   g_last_click_seq = 0xFFFFFFFEu;
 
 /* ---------------------------------------------------------------- Display & Input state */
@@ -76,7 +79,7 @@ static const demo_track_t g_tracks[] = {
 #define NUM_TRACKS ((int)(sizeof(g_tracks) / sizeof(g_tracks[0])))
 
 static const char *g_menu_items[6] = {
-    "Songs", "Artists", "Albums", "Now Playing", "Playlists", "Shuffle Songs"
+    "All songs", "Last played", "Artists", "Albums", "Favorites", "Music folder"
 };
 static const char *g_artists[] = {
     "Daft Punk", "Frank Ocean", "Gorillaz", "M83", "Pink Floyd", "Radiohead", "Tame Impala"
@@ -101,6 +104,18 @@ static int     g_track_idx = 0;
 static int     g_elapsed_s = 72;
 static bool    g_paused = false;
 static uint32_t g_last_sec_ms = 0;
+static bool     g_fav[32];
+
+bool web_fw_music_is_fav(void) { return g_fav[g_track_idx & 31]; }
+
+/* Demo "Next:" answer (sequential, like the device's repeat-all mode) */
+static void web_fill_next(void)
+{
+    int nxt = (g_track_idx + 1) % NUM_TRACKS;
+    snprintf(g_next_ctx.title, sizeof(g_next_ctx.title), "%s", g_tracks[nxt].title);
+    g_next_ctx.has_next = 1u;
+    g_next_ctx.seq++;
+}
 
 stock_music_menu_t *web_fw_music_menu(void)   { return &g_menu; }
 stock_music_list_t *web_fw_music_song(void)   { return &g_song; }
@@ -252,11 +267,12 @@ void view_send_msg(uint32_t page_id, uint32_t type, uint32_t sub_id, uint32_t ev
         /* Select row */
         if (page_id == 2) {
             if (sub_id == 0)      open_page(3);
-            else if (sub_id == 1) open_page(6);
-            else if (sub_id == 2) open_page(7);
-            else if (sub_id == 3) open_page(4);
+            else if (sub_id == 1) open_page(3);
+            else if (sub_id == 2) open_page(6);
+            else if (sub_id == 3) open_page(7);
             else if (sub_id == 4) open_page(3);
-            else if (sub_id == 5) { g_track_idx = (g_track_idx + 3) % NUM_TRACKS; g_elapsed_s = 0; g_paused = false; open_page(4); }
+            else if (sub_id == 5) open_page(3);
+            else if (sub_id == 6) { g_track_idx = (g_track_idx + 3) % NUM_TRACKS; g_elapsed_s = 0; g_paused = false; open_page(4); }
         } else if (page_id == 3) {
             int idx = g_list_offset + (int)sub_id;
             if (idx < NUM_TRACKS) {
@@ -271,6 +287,14 @@ void view_send_msg(uint32_t page_id, uint32_t type, uint32_t sub_id, uint32_t ev
         return;
     }
     if (page_id == 4 && type == 5 && ev == 4) {
+        if (sub_id == NEXT_INFO_SUB) {
+            web_fill_next();
+            return;
+        }
+        if (sub_id == FW_NP_SUB_FAVORITE) {
+            g_fav[g_track_idx & 31] = !g_fav[g_track_idx & 31];
+            return;
+        }
         if (sub_id == 0) {
             g_track_idx = (g_track_idx + NUM_TRACKS - 1) % NUM_TRACKS;
             g_elapsed_s = 0;
@@ -365,6 +389,7 @@ int main(void)
     lv_indev_drv_register(&g_indev_drv);
 
     g_last_sec_ms = 0;
+    g_web_next_ctx = (uint32_t)(uintptr_t)&g_next_ctx;
     open_page(2); /* Start on iPod Music Menu */
 
     emscripten_set_main_loop(main_loop, 0, 1);
