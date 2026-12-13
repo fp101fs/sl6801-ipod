@@ -1,4 +1,4 @@
-# iPod SL (`v2.3`) for SL6801 MP3 Player
+# iPod SL (`v2.4`) for SL6801 MP3 Player
 
 Custom **60 FPS iPod *SL*** firmware for the *Smartlink SL6801* player.
 
@@ -39,6 +39,7 @@ For quick install, go here: [iPod SL Quick Setup](https://fp101fs.github.io/sl68
 - **iPod Menu**: Root `iPod` menu with **Music**, **Settings**, and **Shuffle Songs**.
 - **Now Playing**: 3D-tilted album art, glass sheen, and glossy Aqua progress bar.
 - **Favorites Heart**: Tap the album art to add/remove the track from stock Favorites.
+- **Thumbs Down**: Long-press the album art to block a track; it is skipped from then on (list on the microSD card, clear it in Settings → Clear Thumbs Down).
 - **Up Next**: `Next: <title>` line under the title, accurate in repeat, repeat-one, and shuffle.
 - **Body Colors**: Seven shell colors (Settings → Body Color), each with a matching accent.
 - **Apple Boot Logo**: Replaces the stock splash with a centered `55×68` logo.
@@ -114,7 +115,7 @@ Uses `ziglang` to compile Cortex-M4F Thumb-2 code into `firmware/sl6801_ipod.bin
 - `0x018A8E` (`0x0209E2`, 130 KB): Free flash cave for custom code (`0x00C19000`).
 - `0x028000`: Custom `55×68` Apple boot splash (`4.7 KB`).
 - `0x1F9000` / `0x1FC000`: `TONE` audio and `PSMP` NV settings.
-- **Checksum**: CRC-16/CCITT-FALSE (`poly=0x1021`, `init=0xFFFF`). `v2.3` `FIRM` CRC16 is `0xA047`.
+- **Checksum**: CRC-16/CCITT-FALSE (`poly=0x1021`, `init=0xFFFF`). `v2.4` `FIRM` CRC16 is `0x4371`.
 
 ### Key Patches & Symbols
 - **Touch Open (`0x1BD560`)**: Writes `CST726` I2C `0x38` reg `0x80 = 0x10`.
@@ -132,7 +133,7 @@ Uses `ziglang` to compile Cortex-M4F Thumb-2 code into `firmware/sl6801_ipod.bin
 - `ipod/ipod.ld`: Linker script targeting `0x00C19000` (128 KB cave).
 - `ipod/gen_assets.py`: Generates Click Wheel, 3D album art, sprites, and PCM audio.
 - `ipod/build_ipod.py`: End-to-end Zig build, binary patch, and CRC16 script.
-- `firmware/`: Stock backup, touch-only build, and `sl6801_ipod.bin` (`v2.3`).
+- `firmware/`: Stock backup, touch-only build, and `sl6801_ipod.bin` (`v2.4`).
 - `scripts/`: `flash_ipod.sh`, `flash_sensitive.sh`, `flash_restore.sh`, `patch_sensitivity.py`.
 - `smartlink_flash/`: macOS-built `smtlink_dump` USB bootloader utility.
 
@@ -158,7 +159,11 @@ Uses `ziglang` to compile Cortex-M4F Thumb-2 code into `firmware/sl6801_ipod.bin
 
 ---
 
-## Recent Changes (`v2.3`)
+## Recent Changes (`v2.4`)
+
+- **Thumbs Down**: Long-pressing the album-art cover blocks the current track (custom Now Playing msg `view_send_msg(4, 5, 0x41, 4)`) and skips to the next one. CPU0 stores FNV-1a hashes of blocked track names in `0:\ipod_thumbs_down.bin` (up to 256) and loads them into the shared struct at `0x00800028`. Blocked tracks are skipped automatically while Now Playing is open, left out of planned shuffle picks, and passed over by the `Next:` line. **Settings → Clear Thumbs Down (N)** deletes the list (custom Music menu msg sub `7`). Adds FatFs `f_read` (`0x00DCDF80`) and `f_unlink` (`0x00DCEA52`), located from the reference SDK's identical FatFs layout.
+
+## Earlier Changes (`v2.3`)
 
 - **Root iPod Menu**: Page 2 now opens on an `iPod` menu (**Music**, **Settings**, **Shuffle Songs**). **Music** is the stock list (All songs, Last played, Artists, Albums, Favorites, Music folder); **Settings** holds Body Color. MENU/Back moves Music/Settings -> iPod -> exit with the same `180 ms` slide. The current sub-menu is kept in the prefs word at `0x00800024` (`0xB0D70000 | view << 8 | color`).
 - **Favorites Heart**: Tapping the skewed album-art cover sends the stock Now Playing favorite toggle (`view_send_msg(4, 5, 6, 4)` -> `0x00D55ECC`), which sets the track's "like" flag in the SD media DB (`0:\DBROOT`). A heart on the cover's bottom-right corner shows filled/outline from the music manager flag (`0x0081BE18 + 0x14`), refreshed per track by `0x00D55BFC`.

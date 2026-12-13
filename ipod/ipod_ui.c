@@ -75,7 +75,18 @@ typedef struct {
     volatile uint32_t plan_next;
     uint32_t rng;
     char title[NEXT_TITLE_MAX + 4];
+    /* Thumbs down: FNV-1a hashes of blocked track names, mirrored in BLK_PATH on the SD card */
+    volatile uint32_t cur_blocked; /* the answered current track is blocked -> CPU1 skips it */
+    volatile uint32_t blk_cur;     /* player index that answer was for */
+    volatile uint32_t blk_count;
+    uint32_t blk_loaded;
+    uint32_t blk[256];
 } next_ctx_t;
+#define BLK_MAX         256u
+#define BLK_PATH        "0:\\ipod_thumbs_down.bin"
+#define THUMBS_DOWN_SUB 0x41u /* Now Playing (page 4): block the current track */
+#define CLEAR_BLK_SUB   7u    /* Music menu (page 2): clear the thumbs-down list */
+#define AUTO_SKIP_MAX   50u
 
 static inline next_ctx_t *get_next_ctx(void)
 {
@@ -287,6 +298,8 @@ typedef struct {
     uint8_t last_glow;    /* 0=none, 1=top, 2=bot, 3=left, 4=right, 5=center */
     uint32_t open_ms;     /* timestamp for guaranteed slide-in completion */
     bool slide_done;
+
+    uint8_t auto_skips;   /* consecutive blocked tracks skipped (stops if everything is blocked) */
 
     /* Deferred playback message (waits for ClickTask to close /dev/audio0 before FLAC/MP3 starts) */
     bool pending_msg;
@@ -552,7 +565,7 @@ static void apply_row_colors(ipod_ui_t *ui, int8_t vis)
 /* ---------------------------------------------------------------- Page 2 sub-menus
  *   iPod     : Music, Settings, Shuffle Songs
  *   Music    : the stock music list (All songs, Last played, Artists, Albums, Favorites, Music folder)
- *   Settings : Body Color (cycles) */
+ *   Settings : Body Color (cycles), Clear Thumbs Down */
 static const char *const ROOT_ITEMS[] = {"Music", "Settings", "Shuffle Songs"};
 #define ROOT_ITEM_COUNT 3
 #define ROOT_IDX_MUSIC    0
@@ -570,7 +583,7 @@ static const char *menu_title(uint8_t view)
 static int menu_count(const ipod_ui_t *ui)
 {
     if (ui->menu_view == MENU_ROOT) return ROOT_ITEM_COUNT;
-    if (ui->menu_view == MENU_SETTINGS) return 1;
+    if (ui->menu_view == MENU_SETTINGS) return 2;
     return count_valid_rows(2);
 }
 
@@ -727,6 +740,9 @@ static void list_select(ipod_ui_t *ui, int8_t row_idx)
         } else {
             send_msg_after_click_close(ui, 2, 4, 6u, 4); /* Custom sub_id 6: Shuffle Songs (CPU0 hook) */
         }
+    } else if (ui->menu_view == MENU_SETTINGS && virt == 1) {
+        view_send_msg(2, 4, CLEAR_BLK_SUB, 4); /* CPU0 hook deletes the list file */
+        click_trigger();
     } else if (ui->menu_view == MENU_SETTINGS) {
         /* Body Color cycles in place */
         ui_prefs_set((body_color_idx() + 1u) % BODY_THEME_COUNT, ui->menu_view);
@@ -1016,6 +1032,23 @@ static void art_tap_cb(lv_event_t *e)
     ui->next_due_ms = lv_tick_get() + 300u;
 }
 
+/* Long-press the cover: thumbs down (CPU0 adds the track to the list), then skip to the next track */
+static void art_long_cb(lv_event_t *e)
+{
+    ipod_ui_t *ui = (ipod_ui_t *)e->user_data;
+    if (!ui || !ui->is_play) return;
+    void *indev = lv_indev_get_act();
+    if (!indev) return;
+    int16_t px, py;
+    lv_indev_read_point(indev, &px, &py);
+    if (!point_in_cover(ui->img_art, px, py)) return;
+    view_send_msg(4, 5, THUMBS_DOWN_SUB, 4);
+    click_trigger();
+    lv_label_set_text(ui->lbl_next, "Thumbs down: skipping");
+    lv_obj_clear_flag(ui->lbl_next, LV_OBJ_FLAG_HIDDEN);
+    send_msg_after_click_close(ui, 4, 5, 2, 4); /* Next track */
+}
+
 static void sync_favorite(ipod_ui_t *ui)
 {
     bool real = fw_music_is_fav();
@@ -1046,6 +1079,15 @@ static void sync_next_line(ipod_ui_t *ui)
         ui->next_seq = seq;
         ui->next_waiting = false;
         __sync_synchronize();
+        /* Current track is thumbed down: skip it (only if the player is still on that track) */
+        if (ctx->cur_blocked && ctx->blk_cur == *(volatile const uint32_t *)(FW_PLAYER + 0x18)) {
+            if (ui->auto_skips < AUTO_SKIP_MAX && !ui->pending_msg) {
+                ui->auto_skips++;
+                send_msg_after_click_close(ui, 4, 5, 2, 4); /* Next track */
+            }
+        } else if (!ctx->cur_blocked) {
+            ui->auto_skips = 0;
+        }
         if (ctx->has_next && ctx->title[0]) {
             char buf[NEXT_TITLE_MAX + 8];
             static const char pfx[] = "Next: ";
@@ -1362,14 +1404,37 @@ static void ipod_timer_cb(lv_timer_t *t)
     }
 }
 
+/* "Clear Thumbs Down (N)" (count once CPU0 has loaded the list) */
+static const char *clear_blk_label(char *buf)
+{
+    static const char base[] = "Clear Thumbs Down";
+    size_t j = 0;
+    for (; base[j]; j++) buf[j] = base[j];
+    next_ctx_t *c = get_next_ctx();
+    uint32_t n = c ? c->blk_count : 0u;
+    if (n > 0u) {
+        char d[4];
+        int k = 0;
+        do { d[k++] = (char)('0' + n % 10u); n /= 10u; } while (n && k < 3);
+        buf[j++] = ' ';
+        buf[j++] = '(';
+        while (k) buf[j++] = d[--k];
+        buf[j++] = ')';
+    }
+    buf[j] = '\0';
+    return buf;
+}
+
 static void sync_list_labels(ipod_ui_t *ui)
 {
+    char clear_buf[32];
     for (int i = 0; i < ROW_COUNT; i++) {
         const char *txt;
         if (ui->page_id == 2) {
             int virt = (int)ui->menu_top + i;
             if (virt >= menu_count(ui)) txt = "";
             else if (ui->menu_view == MENU_ROOT) txt = ROOT_ITEMS[virt];
+            else if (ui->menu_view == MENU_SETTINGS && virt == 1) txt = clear_blk_label(clear_buf);
             else if (ui->menu_view == MENU_SETTINGS) txt = BODY_THEMES[body_color_idx()].label;
             else txt = lv_label_get_text_fast(get_stock_row_label(2, virt));
         } else {
@@ -1532,6 +1597,7 @@ static void build_ipod_shell(lv_obj_t *stock_container, uint8_t page_id, const c
         /* Tap the skewed album-art cover to toggle Favorite */
         lv_obj_add_flag(ui->img_art, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(ui->img_art, art_tap_cb, LV_EVENT_CLICKED, ui);
+        lv_obj_add_event_cb(ui->img_art, art_long_cb, LV_EVENT_LONG_PRESSED, ui);
 
         /* Favorite heart over the cover's bottom-right corner (cover corner = art-local (58, 52)) */
         ui->img_heart = lv_img_create(body);
@@ -1704,6 +1770,90 @@ __attribute__((used)) int hook_music_album_create(void)
 }
 
 #ifndef FW_240X320_WASM_SHIM
+/* ---------------------------------------------------------------- Thumbs down list (CPU0 presenter tasks) */
+static uint32_t name_hash(const char *s)
+{
+    uint32_t h = 2166136261u;
+    while (*s) {
+        h ^= (uint8_t)*s++;
+        h *= 16777619u;
+    }
+    return h ? h : 1u;
+}
+
+static void blk_load(next_ctx_t *c)
+{
+    if (c->blk_loaded || !fw_sd_mounted()) return;
+    fw_file_t *f = (fw_file_t *)fw_os_calloc(1u, sizeof(fw_file_t));
+    if (!fw_is_ram(f)) return; /* retry next time */
+    c->blk_loaded = 1u;
+    c->blk_count = 0u;
+    if (f_open(f, BLK_PATH, FA_READ) == 0) { /* no file yet: empty list */
+        uint32_t got = 0u;
+        if (f_read(f, c->blk, BLK_MAX * 4u, &got) == 0) c->blk_count = got / 4u;
+        f_close(f);
+    }
+    fw_os_free(f);
+}
+
+static bool blk_has(const next_ctx_t *c, uint32_t h)
+{
+    for (uint32_t i = 0; i < c->blk_count; i++) {
+        if (c->blk[i] == h) return true;
+    }
+    return false;
+}
+
+/* Hash of the track at list index idx (0 if its name cannot be read). Uses c->title as scratch. */
+static uint32_t track_hash(next_ctx_t *c, uint32_t type, uint32_t idx)
+{
+    rom_memset(c->title, 0, sizeof(c->title));
+    if (fw_music_get_name(type, idx, c->title, 1u) != 1 || !c->title[0]) return 0u;
+    c->title[NEXT_TITLE_MAX - 1u] = '\0';
+    return name_hash(c->title);
+}
+
+static bool track_blocked(next_ctx_t *c, uint32_t type, uint32_t idx)
+{
+    if (c->blk_count == 0u) return false;
+    uint32_t h = track_hash(c, type, idx);
+    return h && blk_has(c, h);
+}
+
+static void blk_add_current(next_ctx_t *c)
+{
+    blk_load(c);
+    uint32_t total = *(volatile const uint32_t *)(FW_PLAYER + 0x14);
+    uint32_t cur   = *(volatile const uint32_t *)(FW_PLAYER + 0x18);
+    if (!c->blk_loaded || cur >= total || c->blk_count >= BLK_MAX) return;
+    uint32_t h = track_hash(c, FW_PLAYER[0x10], cur);
+    if (!h || blk_has(c, h)) return;
+    fw_file_t *f = (fw_file_t *)fw_os_calloc(1u, sizeof(fw_file_t));
+    if (!fw_is_ram(f)) return;
+    uint32_t bw = 0u;
+    int r = -1;
+    if (f_open(f, BLK_PATH, FA_WRITE | 0x30u /* FA_OPEN_APPEND */) == 0) {
+        r = f_write(f, &h, 4u, &bw);
+        f_close(f);
+    }
+    fw_os_free(f);
+    if (r == 0 && bw == 4u) {
+        c->blk[c->blk_count] = h;
+        __sync_synchronize();
+        c->blk_count = c->blk_count + 1u;
+    }
+    c->plan_valid = 0u; /* re-plan shuffle without this track */
+}
+
+static void blk_clear(next_ctx_t *c)
+{
+    if (!fw_sd_mounted()) return;
+    f_unlink(BLK_PATH);
+    c->blk_count = 0u;
+    c->blk_loaded = 1u;
+    c->cur_blocked = 0u;
+}
+
 /* CPU0 Music Menu presenter hook: intercepts custom sub_id 6 ("Shuffle Songs"),
  * enables Shuffle loop mode (1), picks a random track from All Songs, starts
  * playback immediately, and opens Page 4 (Now Playing -> iPod UI). */
@@ -1717,6 +1867,11 @@ __attribute__((used)) void hook_page2_process(void *msg)
         uint16_t sub_id   = *(const uint16_t *)(m + 0x0C);
         uint16_t ev_flag  = *(const uint16_t *)(m + 0x0E);
         uint16_t ev_code  = *(const uint16_t *)(m + 0x14);
+        if (msg_type == 6u && page == 2u && type == 4u && sub_id == CLEAR_BLK_SUB && ev_flag == 1u && ev_code == 4u) {
+            next_ctx_t *c = get_next_ctx();
+            if (c) blk_clear(c);
+            return;
+        }
         if (msg_type == 6u && page == 2u && type == 4u && sub_id == 6u && ev_flag == 1u && ev_code == 4u) {
             fw_music_set_list_type(0u); /* 0 = All Songs, updates total_songs */
             uint32_t total = fw_music_get_total();
@@ -1774,10 +1929,17 @@ static void next_info_fill(next_ctx_t *c)
     bool ok = false;
     uint32_t nxt = 0u;
 
+    blk_load(c);
+    c->blk_cur = cur;
+    c->cur_blocked = (total > 0u && cur < total && track_blocked(c, type, cur)) ? 1u : 0u;
+
     if (total > 0u && cur < total) {
-        if (mode == 0u) {          /* Repeat all: sequential, wraps */
+        if (mode == 0u) {          /* Repeat all: sequential, wraps (shows the first non-blocked track) */
             if (total > 1u) {
                 nxt = (cur + 1u < total) ? (cur + 1u) : 0u;
+                for (uint32_t tries = 0; tries < 16u && nxt != cur && track_blocked(c, type, nxt); tries++) {
+                    nxt = (nxt + 1u < total) ? (nxt + 1u) : 0u;
+                }
                 ok = true;
             }
         } else if (mode == 1u) {   /* Shuffle: keep an existing plan for this track, else plan one */
@@ -1786,8 +1948,12 @@ static void next_info_fill(next_ctx_t *c)
                     c->plan_next < total && c->plan_next != cur) {
                     nxt = c->plan_next;
                 } else {
-                    nxt = next_rand(c) % (total - 1u);
-                    if (nxt >= cur) nxt++;
+                    /* Pick a non-blocked track (the player's own fallback pick is skipped by CPU1) */
+                    for (uint32_t tries = 0; tries < 16u; tries++) {
+                        nxt = next_rand(c) % (total - 1u);
+                        if (nxt >= cur) nxt++;
+                        if (!track_blocked(c, type, nxt)) break;
+                    }
                     c->plan_valid = 0u;
                     __sync_synchronize();
                     c->plan_cur = cur;
@@ -1828,6 +1994,11 @@ __attribute__((used)) void hook_page4_process(void *msg)
         if (msg_type == 6u && page == 4u && type == 5u && sub_id == NEXT_INFO_SUB && ev_flag == 1u && ev_code == 4u) {
             next_ctx_t *c = get_next_ctx();
             if (c) next_info_fill(c);
+            return;
+        }
+        if (msg_type == 6u && page == 4u && type == 5u && sub_id == THUMBS_DOWN_SUB && ev_flag == 1u && ev_code == 4u) {
+            next_ctx_t *c = get_next_ctx();
+            if (c) blk_add_current(c);
             return;
         }
     }

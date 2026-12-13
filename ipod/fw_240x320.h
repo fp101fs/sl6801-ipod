@@ -280,10 +280,13 @@ typedef struct {
 #define fw_sd_mounted() (*(void *volatile const *)0x0081DE54u != NULL)
 #define f_open  FW_FN(0x00DCEEF8, int, (fw_file_t *fp, const char *path, uint8_t mode))
 #define f_close FW_FN(0x00DCF3C8, int, (fw_file_t *fp))
+#define f_read  FW_FN(0x00DCDF80, int, (fw_file_t *fp, void *buf, uint32_t n, uint32_t *done))
 #define f_write FW_FN(0x00DCE13E, int, (fw_file_t *fp, const void *buf, uint32_t n, uint32_t *done))
 #define f_lseek FW_FN(0x00DCE336, int, (fw_file_t *fp, uint64_t ofs))
 #define f_mkdir FW_FN(0x00DCF3FA, int, (const char *path))
 #define f_stat  FW_FN(0x00DCE8C6, int, (const char *path, fw_fileinfo_t *fno))
+/* f_read / f_unlink: same FatFs layout as reference SDK (f_write - 0x1BE, f_write + 0x914) */
+#define f_unlink FW_FN(0x00DCEA52, int, (const char *path))
 
 /* Reserved Cortex-M vector slots in RAM used as lock-free CPU1 <-> CPU0 shared slots */
 #define CLICK_SEQ    (*(volatile uint32_t *)0x0080001Cu)
